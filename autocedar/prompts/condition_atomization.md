@@ -63,6 +63,10 @@ Encoding rules:
 - Keep the schema's identity model: entity equality is type-sensitive, so
   compare through bridge fields when two sides have different entity types.
 - Do not use Cedar templates.
+- Write rules that hold for every entity of a type. Never name a specific
+  entity (such as `User::"Alice"` or `Hotel::"G"`) that comes from an example,
+  test data, or a demo; name one only when the document defines that entity
+  as special for everyone.
 
 If earlier decisions rejected an atom for this requirement, fix exactly what
 the reason names.

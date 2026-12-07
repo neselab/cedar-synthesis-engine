@@ -29,6 +29,7 @@ distinguish the chosen encoding from plausible alternative readings:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -132,9 +133,21 @@ class SymbolicVerificationResult:
 # Subprocess helpers for cedar / symcc.
 # ---------------------------------------------------------------------------
 
-def _action_literal(action: str) -> str:
-    """Render an action name as the ``Action::"..."`` literal symcc expects."""
-    return action if action.startswith("Action::") else f'Action::"{action}"'
+def _file_stem(name: str) -> str:
+    """An atom name made safe as a file name (a model may put '/' or spaces in a name)."""
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("._") or "atom"
+
+
+def _action_literal(action: str, principal_type: str = "") -> str:
+    """Render an action name as the ``Action::"..."`` literal symcc expects.
+
+    In a namespaced schema the action lives in its principal type's namespace
+    (``Ns::Action::"..."``); an action that is already a literal is kept.
+    """
+    if 'Action::"' in action:
+        return action
+    namespace = principal_type.rsplit("::", 1)[0] + "::" if "::" in principal_type else ""
+    return f'{namespace}Action::"{action}"'
 
 
 def _run_cedar_validate(
@@ -214,7 +227,7 @@ def _run_symcc_signal(
         "--principal-type",
         principal_type,
         "--action",
-        _action_literal(action),
+        _action_literal(action, principal_type),
         "--resource-type",
         resource_type,
         "--schema",
@@ -228,7 +241,7 @@ def _run_symcc_signal(
         "--principal-type",
         principal_type,
         "--action",
-        _action_literal(action),
+        _action_literal(action, principal_type),
         "--resource-type",
         resource_type,
         "--schema",
@@ -427,7 +440,7 @@ def _check_type_correctness(
 ) -> SymbolicCheck:
     """Check 3: cedar validate against the composed schema."""
     ok, detail = _run_cedar_validate(
-        schema_path, atom.reference_cedar, workdir, label=f"{atom.name}_validate",
+        schema_path, atom.reference_cedar, workdir, label=f"{_file_stem(atom.name)}_validate",
     )
     return SymbolicCheck(name="type-correct", passed=ok, detail=detail)
 
@@ -468,7 +481,7 @@ def _check_satisfiability(
             detail="liveness atom has no reference encoding",
         )
     principal_type, resource_type = _principal_resource(atom)
-    policy_path = workdir / f"{atom.name}_sat.cedar"
+    policy_path = workdir / f"{_file_stem(atom.name)}_sat.cedar"
     policy_path.write_text(atom.reference_cedar)
     always_denies, output = _run_symcc(
         schema_path,
@@ -508,7 +521,7 @@ def _check_never_errors(
     from autocedar.harness.solver_wrapper import run_never_errors_check
 
     principal_type, resource_type = _principal_resource(atom)
-    policy_path = workdir / f"{atom.name}_never_errors.cedar"
+    policy_path = workdir / f"{_file_stem(atom.name)}_never_errors.cedar"
     policy_path.write_text(atom.reference_cedar)
     # symcc's never-errors takes one policy; the harness check splits a
     # reference that holds several and checks each.
@@ -516,7 +529,7 @@ def _check_never_errors(
         schema_path,
         str(policy_path),
         principal_type,
-        _action_literal(atom.action),
+        _action_literal(atom.action, principal_type),
         resource_type,
     )
     return SymbolicCheck(
@@ -546,7 +559,7 @@ def _check_match_shape(
             ),
         ]
     principal_type, resource_type = _principal_resource(atom)
-    policy_path = workdir / f"{atom.name}_match_shape.cedar"
+    policy_path = workdir / f"{_file_stem(atom.name)}_match_shape.cedar"
     policy_path.write_text(atom.reference_cedar)
 
     never_matches = _run_symcc_signal(
@@ -744,7 +757,7 @@ def _check_same_role_duplicates(
     if role is None or atom.constraint_type == "disjointness":
         return out
 
-    atom_path = workdir / f"{atom.name}_dup.cedar"
+    atom_path = workdir / f"{_file_stem(atom.name)}_dup.cedar"
     atom_path.write_text(atom.reference_cedar)
     principal_type, resource_type = _principal_resource(atom)
     for prior in prior_atoms:
@@ -823,11 +836,11 @@ def _check_sugar_universal(
                 ),
             )
         principal_type, resource_type = _principal_resource(atom)
-        atom_path = workdir / f"{atom.name}_disjoint_reference.cedar"
-        target_path = workdir / f"{atom.name}_disjoint_target.cedar"
+        atom_path = workdir / f"{_file_stem(atom.name)}_disjoint_reference.cedar"
+        target_path = workdir / f"{_file_stem(atom.name)}_disjoint_target.cedar"
         atom_path.write_text(atom.reference_cedar)
         target_path.write_text(
-            f'permit (principal, action == {_action_literal(atom.action)}, resource)\n'
+            f'permit (principal, action == {_action_literal(atom.action, principal_type)}, resource)\n'
             f"when {{ {target} }};\n",
         )
         signal = _run_symcc_signal(

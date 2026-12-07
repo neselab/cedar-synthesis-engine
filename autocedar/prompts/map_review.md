@@ -20,7 +20,8 @@ Approve the map only if all of these hold:
    Cedar denies such requests by default; it is not a condition.
 3. Each condition sits under the scopes its own section or text names, and
    nowhere else. Reject a condition attached to an action whose section does
-   not contain it.
+   not contain it. A general sentence that gives access to all actions or all
+   resources names every action it covers.
 4. The slices match the ways the document allows each scope, and each slice
    holds exactly the conditions that must hold together. A sentence is one
    condition: an "at least one of" or "or" inside it belongs to that condition,
@@ -30,6 +31,16 @@ Approve the map only if all of these hold:
    whether its list is complete; an unmarked scope is not a problem.
 6. Rules for interpretation are the sentences that tell how to read the
    others.
+7. Every schema action the document allows, directly or through a general
+   sentence, has a scope. The map text ends with the schema actions that have
+   no scope; each of them will always be denied. For each one the document
+   allows, reject with `other`, name the action, and quote the sentence that
+   allows it.
+8. The map agrees with the document's worked examples: a request the document
+   says is allowed falls in some slice, and one it says is denied falls in
+   none. Reject with `other` for each example the map gets wrong.
+
+Look for what the map leaves out, not only for what it gets wrong.
 
 Approve the map when you have no objection, and say in one sentence why. When
 you reject, list every problem as one objection, with ids exactly as in the

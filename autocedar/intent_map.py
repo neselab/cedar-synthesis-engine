@@ -233,6 +233,13 @@ class IntentMap:
                 missing.append(triple)
         return missing
 
+    def unscoped_actions(self, schema_triples: set[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+        """Schema (principal type, action, resource type) triples no scope covers: always denied."""
+        qualified = {t for t in schema_triples if "::" in t[0]}
+        bare = lambda name: name.rsplit("::", 1)[-1]
+        covered = {(bare(s.principal_type), _bare_action(s.action), bare(s.resource_type)) for s in self.scopes}
+        return sorted(t for t in (qualified or schema_triples) if (bare(t[0]), t[1], bare(t[2])) not in covered)
+
     def drop_scopes(self, triples: list[tuple[str, str, str]]) -> list[str]:
         """Remove the scopes for these requests, their slices, and conditions left without a scope.
 
@@ -804,7 +811,7 @@ def condition_shape_issue(reference_cedar: str, atom: PropertyAtom, cedar_path: 
         return "A condition atom must state its condition in a when or unless clause."
     action = policy.get("action", {})
     if action.get("op") != "==" or action.get("entity", {}).get("id") != _bare_action(atom.action):
-        return f"The policy's action must be exactly Action::\"{_bare_action(atom.action)}\"."
+        return f"The policy's action must be exactly {_scope_action(atom.principal_types[0] if atom.principal_types else '', atom.action)}."
     for var, types in (("principal", atom.principal_types), ("resource", atom.resource_types)):
         clause = policy.get(var, {})
         if clause.get("op") == "All":
@@ -909,7 +916,7 @@ def merge_conditions(scope: MapScope, atoms: list[PropertyAtom], *, cedar_path: 
         clauses.append(policy_conditions(atom.reference_cedar))
     head = (
         f"permit (\n  principal is {scope.principal_type},\n"
-        f"  action == Action::\"{_bare_action(scope.action)}\",\n"
+        f"  action == {_scope_action(scope.principal_type, scope.action)},\n"
         f"  resource is {scope.resource_type}\n)"
     )
     return head + "".join(f"\n{clause}" for clause in clauses if clause) + ";"
@@ -933,8 +940,8 @@ def _derived_atom(*, name, kind, scope, cedar, summary, atoms) -> PropertyAtom:
 
 def _deny_all(scope: MapScope) -> str:
     return (
-        f"permit (principal is {scope.principal_type}, action == Action::\""
-        f"{_bare_action(scope.action)}\", resource is {scope.resource_type}) when {{ false }};"
+        f"permit (principal is {scope.principal_type}, action == "
+        f"{_scope_action(scope.principal_type, scope.action)}, resource is {scope.resource_type}) when {{ false }};"
     )
 
 
@@ -979,8 +986,16 @@ def schema_declarations(schema_text: str, *, cedar_path: str) -> set[str]:
 
 
 def describe_schema_actions(triples: set[tuple[str, str, str]]) -> str:
-    rows = sorted({f"- action {a}: principal {p}, resource {r}" for p, a, r in triples if "::" not in p})
+    # A namespaced schema is shown with its qualified type names, which are the names policies must use.
+    qualified = {t for t in triples if "::" in t[0]}
+    rows = sorted({f"- action {a}: principal {p}, resource {r}" for p, a, r in (qualified or triples)})
     return "\n".join(rows) or "- none"
+
+
+def _scope_action(principal_type: str, action: str) -> str:
+    """The action literal for a scope: in a namespaced schema, the principal type's namespace."""
+    from .grounding import _action_literal
+    return _action_literal(_bare_action(action), principal_type)
 
 
 def _bare_action(action: str) -> str:

@@ -536,3 +536,32 @@ def test_condition_packet_asks_only_for_the_scopes_still_open() -> None:
     assert packet.scope_ids == ["s_signoff"]
     assert "Scope s_release" not in packet.text
     assert "Already approved for this requirement" in packet.text and "release (User / WorkOrder)" in packet.text
+
+
+def test_namespaced_schema_uses_qualified_actions_and_types() -> None:
+    from autocedar.grounding import _action_literal
+    from autocedar.intent_map import _deny_all, describe_schema_actions
+
+    assert _action_literal("view", "Tax::Professional") == 'Tax::Action::"view"'
+    assert _action_literal("view", "User") == 'Action::"view"'
+    assert _action_literal('Tax::Action::"view"', "Tax::Professional") == 'Tax::Action::"view"'
+    scope = MapScope(id="s", action="view", principal_type="Tax::Professional", resource_type="Tax::Document")
+    assert _deny_all(scope) == (
+        'permit (principal is Tax::Professional, action == Tax::Action::"view", '
+        "resource is Tax::Document) when { false };"
+    )
+    triples = {("Tax::Professional", "view", "Tax::Document"), ("Professional", "view", "Document")}
+    assert describe_schema_actions(triples) == "- action view: principal Tax::Professional, resource Tax::Document"
+    assert describe_schema_actions({("User", "view", "Doc")}) == "- action view: principal User, resource Doc"
+
+
+def test_unscoped_actions_are_listed_for_the_reviewer() -> None:
+    from autocedar.pipeline import _unscoped_note
+
+    m = IntentMap(scopes=[MapScope(id="v", action="view", principal_type="User", resource_type="Doc")], slices=[], sentences=[])
+    triples = {("User", "view", "Doc"), ("User", "create", "Doc"), ("User", "grant", "Doc")}
+    assert m.unscoped_actions(triples) == [("User", "create", "Doc"), ("User", "grant", "Doc")]
+    assert "create: principal User, resource Doc" in _unscoped_note(m.unscoped_actions(triples))
+    ns = {("Tax::Pro", "view", "Tax::Doc"), ("Pro", "view", "Doc")}
+    scoped = IntentMap(scopes=[MapScope(id="v", action="view", principal_type="Tax::Pro", resource_type="Tax::Doc")], slices=[], sentences=[])
+    assert scoped.unscoped_actions(ns) == []

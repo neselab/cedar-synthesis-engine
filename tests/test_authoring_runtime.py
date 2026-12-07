@@ -83,7 +83,7 @@ def test_property_prompt_keeps_all_encodings_once_and_logs_usage():
     assert '"atom_name"' not in prompt  # Successful approval is already represented by approved atoms.
     assert len(prompt) < sum(len(json.dumps(a.__dict__, default=str)) for a in atoms) / 2
     assert usage[0]["input_tokens"] == 100
-    assert usage[0]["effort"] == "low"
+    assert usage[0]["effort"] == "high"  # the configured (default) effort; no forced low effort for Codex
 
 
 def test_property_summary_preserves_sugar_semantics():

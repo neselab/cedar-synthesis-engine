@@ -387,10 +387,8 @@ def _action_literal(atom: PropertyAtom) -> str:
     Accepts both ``"read"`` (bare) and ``Action::"read"`` (already-qualified)
     forms — bare forms are wrapped in ``Action::"..."``.
     """
-    a = atom.action
-    if a.startswith("Action::"):
-        return a
-    return f'Action::"{a}"'
+    from .grounding import _action_literal as literal
+    return literal(atom.action, _principal_type(atom))
 
 
 # ---------------------------------------------------------------------------

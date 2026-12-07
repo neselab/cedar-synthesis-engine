@@ -35,6 +35,11 @@ Approve an atom only if every point below holds. Otherwise reject it.
    allow.
 6. A schema atom's types must match the requirements: for example, a field
    compared with set membership is a set, not a string.
+7. A rule must hold for every entity of a type. Reject an atom that names a
+   specific entity (such as `User::"Alice"` or `Hotel::"G"`) taken from an
+   example, test data, or a demo; approve a named entity only when the
+   document defines that entity as special for everyone (for example, the one
+   entity that stands for unauthenticated users).
 
 Earlier approved atoms are listed for context. An atom may repeat part of an
 earlier one; reject it only if it contradicts an earlier atom or the

@@ -720,7 +720,7 @@ def test_propose_property_atom_returns_none_for_completion() -> None:
     assert atom is None
 
 
-def test_codex_property_proposal_uses_low_effort() -> None:
+def test_codex_property_proposal_uses_the_configured_effort() -> None:
     fake = _FakeAnthropic(_make_response(PropertyAtomsResponse(atoms=[])))
     client = LLMClient(client=fake, provider="codex", model="gpt-5.5", effort="high")
 
@@ -731,7 +731,7 @@ def test_codex_property_proposal_uses_low_effort() -> None:
         prior_decisions=[],
     )
 
-    assert fake.messages.last_kwargs["output_config"]["effort"] == "low"
+    assert fake.messages.last_kwargs["output_config"]["effort"] == "high"
 
 
 def test_disjointness_translation_canonicalizes_forbid_reference() -> None:

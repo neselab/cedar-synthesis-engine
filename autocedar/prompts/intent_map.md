@@ -9,7 +9,8 @@ actions with their principal and resource types.
 Return an IntentMapResponse:
 
 - `scopes`: one per (principal type, action, resource type) that the document
-  allows or restricts. Use names exactly as in the schema. Set `exhaustive` to
+  allows or restricts, directly or through a general sentence (see Rules).
+  Use names exactly as in the schema. Set `exhaustive` to
   true when the document says it lists every way the scope can be allowed ("if
   and only if", "only", or a rule that requests not described are denied), and
   to null otherwise. Do not guess: AutoCedar asks the person whether the list
@@ -37,6 +38,16 @@ Return an IntentMapResponse:
     with every requirement.
 
 Rules:
+- A sentence that gives a role or requester access to all actions or all
+  resources ("someone with the admin role may access all associated
+  resources") names every schema action it covers. Make a scope for each such
+  action, including actions the document never names one by one, and attach
+  the sentence to all of them. Check every schema action in the list: one the
+  document allows in any way needs a scope.
+- Worked examples in the document ("Alice views Gray-Res1: Allow") are not
+  conditions, but they show what the author intends. The map must agree with
+  them: a request the document says is allowed falls in some slice, and a
+  request it says is denied falls in none.
 - A condition applies only to the scopes its own section or text names.
   Requirements listed under one action never apply to another action, even
   when another section repeats the same sentence word for word; repeated

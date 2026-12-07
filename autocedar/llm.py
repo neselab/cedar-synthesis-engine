@@ -529,7 +529,8 @@ def _normalize_disjointness_reference(llm: _LLMPropertyAtom) -> str:
     resource = llm.resource_types[0] if llm.resource_types else ""
     principal_fragment = f"principal is {principal}" if principal else "principal"
     resource_fragment = f"resource is {resource}" if resource else "resource"
-    action = llm.action if llm.action.startswith("Action::") else f'Action::"{llm.action}"'
+    from .grounding import _action_literal
+    action = _action_literal(llm.action, principal)
     return (
         f"permit ({principal_fragment}, action == {action}, {resource_fragment})\n"
         f"when {{ !({target}) }};"
@@ -1210,9 +1211,8 @@ class LLMClient:
 
 
 def _stage2_effort(provider: str, configured_effort: str) -> str:
-    """Use cheap bounded reasoning for Codex property-level calls."""
-    if canonical_provider_id(provider) == "codex":
-        return "low"
+    """The configured effort, for every provider: map, atom and review calls get the same reasoning effort
+    as the rest of the run (and as the baselines AutoCedar is compared with)."""
     return configured_effort
 
 

@@ -48,6 +48,7 @@ from autocedar.critic import (
 from autocedar.grounding import (
     CEDAR_PATH,
     _check_never_errors,
+    _file_stem,
     _is_symcc_tool_error,
     _run_symcc,
     _states_no_condition,
@@ -457,7 +458,10 @@ def _build_reviewed_intent_map(
                 return accept_unapproved(f"The mapper failed on a revision: {exc}")
             mapper_calls += 1
             continue
-        intent_map.review_text = intent_map.render(source_doc) + _left_out_note(left_out, source_doc)
+        intent_map.review_text = (
+            intent_map.render(source_doc) + _left_out_note(left_out, source_doc)
+            + _unscoped_note(intent_map.unscoped_actions(triples))
+        )
         intent_map.outline = outline
         _, decision = _normalize_review_result(intent_map, review_atom(intent_map))
         decision = _settle_left_out_objections(decision, set(left_out))
@@ -539,6 +543,13 @@ def _schema_refusal_reason(repair_records: list[dict[str, Any]]) -> str:
     if record.get("schema_validation"):
         return "The repaired schema did not pass `cedar validate`."
     return "No schema change was proposed."
+
+
+def _unscoped_note(unscoped: list[tuple[str, str, str]]) -> str:
+    """The schema actions the map gives no scope, for the map reviewer: each one is always denied."""
+    lines = ["", "SCHEMA ACTIONS WITH NO SCOPE (always denied)"]
+    lines += [f"- {a}: principal {p}, resource {r}" for p, a, r in unscoped] or ["- none"]
+    return "\n" + "\n".join(lines)
 
 
 def _left_out_note(node_ids: list[str], source_doc: Any) -> str:
@@ -2710,7 +2721,7 @@ def _dead_slice_floors(derived: list[PropertyAtom], schema_path: Path, workdir: 
     for atom in derived:
         if atom.constraint_type != "floor":
             continue
-        path = workdir / f"{atom.name}.cedar"
+        path = workdir / f"{_file_stem(atom.name)}.cedar"
         path.write_text(atom.reference_cedar)
         denies, output = _run_symcc(
             str(schema_path),

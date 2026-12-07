@@ -701,3 +701,11 @@ def test_generate_adversarial_examples_with_explicit_alternatives(
     labels = {a.label for a in atom.alternatives_considered}
     assert labels == {"owner-or-admin"}
     assert len(examples) == 1
+
+
+def test_atom_names_become_safe_file_names() -> None:
+    from autocedar.grounding import _file_stem
+
+    assert _file_stem("subscriber-content-access/movie") == "subscriber-content-access_movie"
+    assert _file_stem("a b/../c") == "a_b_.._c"
+    assert _file_stem("floor__s__x") == "floor__s__x"
