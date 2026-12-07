@@ -20,7 +20,10 @@ Approve the map only if all of these hold:
    Cedar denies such requests by default; it is not a condition.
 3. Each condition sits under the scopes its own section or text names, and
    nowhere else. Reject a condition attached to an action whose section does
-   not contain it.
+   not contain it. One exception: a pre-condition that every section about a
+   role's actions states (for example, that the actor must be logged on) also
+   restricts that role's scopes that come from text with no section of their
+   own, such as a problem statement; reject a map that leaves them out.
 4. The slices match the ways the document allows each scope, and each slice
    holds exactly the conditions that must hold together. A sentence is one
    condition: an "at least one of" or "or" inside it belongs to that condition,
@@ -30,6 +33,17 @@ Approve the map only if all of these hold:
    whether its list is complete; an unmarked scope is not a problem.
 6. Rules for interpretation are the sentences that tell how to read the
    others.
+7. A sentence whose only content is a displayed message, a notification, or
+   a step of the user interface is not a condition. A sentence written as a
+   system step that limits what a user may act on ("the system displays the
+   claims the adjuster handled last quarter") is a
+   condition, and so is a brief description that limits whose resource or
+   which period. When a sentence names the check that decides a request, the
+   check is the condition, never the display. A notice or a confirmation that
+   must happen before an action is a condition of that action. A system step
+   that shows a user a stored record means the user may read it: reject a map
+   with no scope for that read. A statement that some data is sensitive and
+   needs extra security restricts every scope that reads or changes it.
 
 Approve the map when you have no objection, and say in one sentence why. When
 you reject, list every problem as one objection, with ids exactly as in the

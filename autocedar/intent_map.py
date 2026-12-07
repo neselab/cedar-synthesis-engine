@@ -400,7 +400,12 @@ class IntentMap:
     # -- step 5: status ------------------------------------------------------
 
     def grounding(self, approved: Iterable[PropertyAtom]) -> dict[tuple[str, str], PropertyAtom]:
-        """Approved condition atom for each (condition node, scope) pair."""
+        """Approved condition atom for each (condition node, scope) pair.
+
+        When a pair has more than one, the latest approved wins: a later atom
+        for the same requirement and scope rewrites an earlier one after a
+        rejection or a policy audit, and the earlier one must not stay in force.
+        """
         out: dict[tuple[str, str], PropertyAtom] = {}
         for atom in approved:
             if atom.constraint_type != CONDITION:
@@ -408,7 +413,7 @@ class IntentMap:
             for node_id in atom_source_ids(atom):
                 for scope in self.scopes_for_node(node_id):
                     if atom_fits_scope(atom, scope):
-                        out.setdefault((node_id, scope.id), atom)
+                        out[(node_id, scope.id)] = atom
         return out
 
     def unsolved_scopes(self, node_id: str, approved: Iterable[PropertyAtom]) -> list[MapScope]:
@@ -518,6 +523,33 @@ class IntentMap:
             sentence.kind, sentence.slice_ids, sentence.restricts_scope_ids = new_kind, slice_ids, scope_ids
         return ""
 
+    def reslice(self, scope_id: str, groups: list[list[str]], *, prefix: str, summary: str = "") -> list[str]:
+        """Rebuild a scope's ways (slices) from groups of sentences; return the sentences that left the map.
+
+        Each group is one way to be allowed (slices are ORed). Approved
+        conditions stay valid: each belongs to a sentence and a scope, not to
+        a slice. A sentence of the old ways in no group, and with no other
+        slice or restriction, no longer constrains anything and leaves the map.
+        """
+        old_slices = {sl.id for sl in self.slices if sl.scope_id == scope_id}
+        self.slices = [sl for sl in self.slices if sl.id not in old_slices]
+        for x in self.sentences:
+            x.slice_ids = [i for i in x.slice_ids if i not in old_slices]
+        for g_index, group in enumerate(groups):
+            slice_id = f"{prefix}_{scope_id}_{g_index}"
+            self.slices.append(MapSlice(slice_id, scope_id, summary[:120]))
+            for n in group:
+                current = next((x for x in self.sentences if x.node_id == n), None)
+                if current is None:
+                    self.sentences.append(MapSentence(n, CONDITION, [slice_id]))
+                else:
+                    current.kind = CONDITION
+                    current.slice_ids = list(dict.fromkeys(current.slice_ids + [slice_id]))
+        orphaned = [x.node_id for x in self.sentences
+                    if x.kind == CONDITION and not x.slice_ids and not x.restricts_scope_ids]
+        self.sentences = [x for x in self.sentences if x.node_id not in orphaned]
+        return orphaned
+
     def render(self, doc: SourceDocument) -> str:
         """Plain-text map for reviewers: every node with its source sentence."""
         text = {node.id: node.text for node in doc.nodes}
@@ -578,7 +610,7 @@ class PermissionsQuestion:
             "The requirements do not say whether they list every way to allow these actions:",
         ]
         lines += [
-            f"  - {_bare_action(s.action)} (principal {s.principal_type}, resource {s.resource_type})"
+            f"  - [{s.id}] {_bare_action(s.action)} (principal {s.principal_type}, resource {s.resource_type})"
             for s in self.scopes
         ]
         lines += [
@@ -590,6 +622,61 @@ class PermissionsQuestion:
 
     def to_dict(self) -> dict[str, Any]:
         return {"question": self.name, "scopes": [asdict(s) for s in self.scopes]}
+
+
+WRITER_OBJECTION_KINDS = ("move_condition", "drop_sentence", "make_interpretation", "reslice_scope")
+
+
+@dataclass
+class MapObjectionQuestion:
+    """Asks whether the condition writer's objection to the map is right.
+
+    The writer is the first step that reads a sentence against the schema and
+    the other conditions of its slice, so it can see a placement the map
+    review missed: a sentence in the wrong scope, a sentence that is not a
+    requirement, or conditions of different ways joined with AND. Approve
+    changes the map as the objection says; reject keeps the map, and the
+    writer encodes the sentence where the map puts it.
+    """
+
+    objection: dict[str, Any]
+    sentence: str
+    placement: list[str]
+    affected: list[str]
+    outline: str = ""
+    name: str = "writer_map_objection"
+
+    def render(self) -> str:
+        o = self.objection
+        lines = [
+            "IS THE CONDITION WRITER'S OBJECTION TO THE INTENT MAP RIGHT?",
+            "",
+            "Sentence:",
+            f"  {self.sentence}",
+            "Where the map puts it now:",
+        ]
+        lines += [f"  - {p}" for p in self.placement] or ["  - nowhere"]
+        lines += ["", f"The writer's objection ({o.get('kind')}): {o.get('detail', '')}"]
+        if o.get("slice_ids") or o.get("restricts_scope_ids"):
+            lines.append(
+                f"  Proposed place: slices {o.get('slice_ids') or []}, "
+                f"restricts every request of scopes {o.get('restricts_scope_ids') or []}"
+            )
+        if o.get("slice_groups"):
+            lines.append(f"  Proposed ways for scope {o.get('scope_id')} (one list of sentences per way):")
+            lines += [f"    - {group}" for group in o["slice_groups"]]
+        lines += ["", "The part of the map it changes:"]
+        lines += [f"  {a}" for a in self.affected]
+        lines += [
+            "",
+            "Approve: the document supports the objection; the map changes as it says.",
+            "Reject: the map is right as it is; the writer encodes the sentence where the map puts it.",
+        ]
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"question": self.name, "objection": self.objection, "sentence": self.sentence,
+                "placement": self.placement}
 
 
 @dataclass
@@ -745,6 +832,11 @@ def build_condition_packet(
     lines.extend(f"  {_format_node(by_id[n])}" for n in rules if n in by_id)
     if not rules:
         lines.append("  - none")
+    lines += ["", "Scopes and slices of the whole map (ids, for a map objection only):"]
+    for scope in intent_map.scopes:
+        slices = "; ".join(f"{sl.id} ({sl.summary[:60]})" for sl in intent_map.scope_slices(scope.id)) or "none"
+        lines.append(f"  {scope.id}: {scope.principal_type} / {_bare_action(scope.action)} / "
+                     f"{scope.resource_type}; slices: {slices}")
     lines.append(f"</{CONDITION_PACKET_TAG}>")
     return ConditionPacket(
         id=f"condition.{node.ordinal:04d}.step{step:04d}",

@@ -296,6 +296,30 @@ def _build_parser() -> argparse.ArgumentParser:
             "--noisy raises it to fit the document."
         ),
     )
+    author_p.add_argument(
+        "--audit-rounds",
+        type=int,
+        default=0,
+        help=(
+            "Feedback rounds after the run (default: 0). Each round sends slice contradictions, "
+            "or the findings of a policy audit by a model of another family, back to the writer and "
+            "resumes the run; it stops when the audit approves. A last audit reports the final verdict."
+        ),
+    )
+    author_p.add_argument(
+        "--parallel",
+        type=int,
+        default=2,
+        help=(
+            "Requirements whose conditions are written and reviewed at the same time (default: 2). "
+            "A prefetched answer is used only when its question is exactly the one the run asks; 1 turns it off."
+        ),
+    )
+    author_p.add_argument("--audit-provider", choices=CANONICAL_PROVIDER_IDS, default=None,
+                     help="Provider of the second reviewer (audit, map settling); default: the other model family.")
+    author_p.add_argument("--audit-model", default=None, help="Model of the second reviewer.")
+    author_p.add_argument("--audit-effort", choices=["low", "medium", "high", "max"], default=None,
+                     help="Reasoning effort of the second reviewer.")
     author_p.set_defaults(func=_cmd_author)
 
     resume_p = sub.add_parser(
@@ -388,7 +412,45 @@ def _build_parser() -> argparse.ArgumentParser:
             "--noisy raises it to fit the document."
         ),
     )
+    resume_p.add_argument(
+        "--audit-rounds",
+        type=int,
+        default=0,
+        help=(
+            "Feedback rounds after the run (default: 0). Each round sends slice contradictions, "
+            "or the findings of a policy audit by a model of another family, back to the writer and "
+            "resumes the run; it stops when the audit approves. A last audit reports the final verdict."
+        ),
+    )
+    resume_p.add_argument(
+        "--parallel",
+        type=int,
+        default=2,
+        help=(
+            "Requirements whose conditions are written and reviewed at the same time (default: 2). "
+            "A prefetched answer is used only when its question is exactly the one the run asks; 1 turns it off."
+        ),
+    )
+    resume_p.add_argument("--audit-provider", choices=CANONICAL_PROVIDER_IDS, default=None,
+                     help="Provider of the second reviewer (audit, map settling); default: the other model family.")
+    resume_p.add_argument("--audit-model", default=None, help="Model of the second reviewer.")
+    resume_p.add_argument("--audit-effort", choices=["low", "medium", "high", "max"], default=None,
+                     help="Reasoning effort of the second reviewer.")
     resume_p.set_defaults(func=_cmd_resume)
+
+    audit_p = sub.add_parser(
+        "audit",
+        help="Audit a finished session's policy against its document; write a patched copy to resume.",
+    )
+    audit_p.add_argument("session", help="Finished session directory to audit.")
+    audit_p.add_argument("--out", required=True, help="Directory for the patched session copy (input to resume).")
+    audit_p.add_argument("--round", type=int, default=1, help="Audit round number, for the records.")
+    audit_p.add_argument("--provider", choices=CANONICAL_PROVIDER_IDS, default=None,
+                         help="Provider for the auditor (default: a family other than the session's reviewer).")
+    audit_p.add_argument("--model", default=None, help="Model for the auditor.")
+    audit_p.add_argument("--effort", choices=["low", "medium", "high", "max"], default=None,
+                         help="Reasoning effort for the auditor.")
+    audit_p.set_defaults(func=_cmd_audit)
 
     verify_p = sub.add_parser(
         "verify",
@@ -760,38 +822,19 @@ def _cmd_author(args: argparse.Namespace) -> int:
     llm = LLMClient(provider=config.provider, model=model, effort=effort)
 
     spec_text = spec_path.read_text()
-
-    model_reviewer = ModelReviewer(_review_llm(args, config, llm), spec_text)
-
-    def reviewer(atom):
-        if _model_review_enabled(args):
-            return model_reviewer(atom)
-        reviewed = interactive_review_loop(
-            [atom],
-            llm=llm,
-            spec_text=spec_text,
-        )
-        return reviewed[0]
-
-    def property_progress(payload):
-        print(f"property progress: {format_property_progress(payload)}", flush=True)
-
-    reviewer.property_progress = property_progress  # type: ignore[attr-defined]
-    reviewer.schema_ready = model_reviewer.schema_ready  # type: ignore[attr-defined]
+    kit = _AuthoringKit(args, config, llm, spec_text)
 
     result = author_pipeline(
         spec_path=spec_path,
         output_dir=Path(args.out),
         session_id=args.session_id,
-        review_atom=reviewer,
+        review_atom=kit.reviewer(),
         **author_hooks(llm, model=model, provider=config.provider),
         schema_path_override=args.schema,
         run_incremental_checks=False,
-        max_schema_gap_repairs=getattr(args, "max_schema_gap_repairs", None),
-        max_map_rounds=getattr(args, "max_map_rounds", MAP_ROUNDS),
-        max_property_proposals=getattr(args, "max_proposals", DEFAULT_MAX_PROPERTY_PROPOSALS),
-        noisy=getattr(args, "noisy", False),
+        **kit.pipeline_options(),
     )
+    result = kit.feedback(result, Path(args.out))
 
     completed = _authoring_completed(result)
     print(f"session:   {result.session_dir}")
@@ -803,6 +846,40 @@ def _cmd_author(args: argparse.Namespace) -> int:
         for note in result.notes:
             print(f"  - {note}")
     return 0 if completed else 1
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    from autocedar.policy_audit import apply_audit, run_audit
+
+    from autocedar.policy_audit import model_family, other_family_provider, writer_families
+
+    session_dir = Path(args.session)
+    if not any((session_dir / d / "candidate.cedar").exists() for d in ("harness_runs/scenario", "scenario")):
+        raise SystemExit(f"session has no final policy to audit: {session_dir}")
+    families = writer_families(session_dir)
+    if args.provider is None and args.model is None:
+        # An auditor of the writer's own family shares its blind spots: use the other family.
+        other = other_family_provider(families)
+        if other is not None:
+            args.provider = other
+            print(f"audit: the session was reviewed by {', '.join(sorted(families))} models; auditing with provider {other}")
+    config = _command_provider_config(args)
+    _require_provider_auth(config.provider)
+    if model_family(config.provider, config.model or "") in families:
+        print(f"audit: warning: the auditor ({config.provider}:{config.model}) is of the same family as the "
+              f"session's reviewer; it tends to share the writer's blind spots")
+    llm = LLMClient(provider=config.provider, model=config.model,
+                    effort=config.reasoning_effort or DEFAULT_EFFORT)
+    audit = run_audit(llm, session_dir)
+    report = apply_audit(session_dir, audit, Path(args.out), round_number=args.round)
+    print(f"audit: {audit.decision} | {audit.reason}")
+    for f in report["applied"]:
+        print(f"  applied {f['kind']}: {', '.join(f['atom_names']) or f['node_id']} | {f['detail'][:200]}")
+    for f in report["not_applied"]:
+        print(f"  not applied {f['kind']} ({f['why']}): {f['detail'][:200]}")
+    print(f"revoked {len(report['revoked_atoms'])} conditions; reopened {len(report['reopened_source_ids'])} sentences")
+    print(f"patched session: {args.out}")
+    return 0 if audit.decision == "approve" or report["applied"] else 2
 
 
 def _cmd_resume(args: argparse.Namespace) -> int:
@@ -820,37 +897,19 @@ def _cmd_resume(args: argparse.Namespace) -> int:
     effort = config.reasoning_effort or DEFAULT_EFFORT
     llm = LLMClient(provider=config.provider, model=model, effort=effort)
     spec_text = spec_path.read_text()
-    model_reviewer = ModelReviewer(_review_llm(args, config, llm), spec_text)
-
-    def reviewer(atom):
-        if _model_review_enabled(args):
-            return model_reviewer(atom)
-        reviewed = interactive_review_loop(
-            [atom],
-            llm=llm,
-            spec_text=spec_text,
-        )
-        return reviewed[0]
-
-    def property_progress(payload):
-        print(f"property progress: {format_property_progress(payload)}", flush=True)
-
-    reviewer.property_progress = property_progress  # type: ignore[attr-defined]
-    reviewer.schema_ready = model_reviewer.schema_ready  # type: ignore[attr-defined]
+    kit = _AuthoringKit(args, config, llm, spec_text)
 
     result = author_pipeline(
         spec_path=spec_path,
         output_dir=Path(args.out),
         session_id=args.session_id,
-        review_atom=reviewer,
+        review_atom=kit.reviewer(),
         **author_hooks(llm, model=model, provider=config.provider),
         resume_from=session_dir,
         run_incremental_checks=False,
-        max_schema_gap_repairs=getattr(args, "max_schema_gap_repairs", None),
-        max_map_rounds=getattr(args, "max_map_rounds", MAP_ROUNDS),
-        max_property_proposals=getattr(args, "max_proposals", DEFAULT_MAX_PROPERTY_PROPOSALS),
-        noisy=getattr(args, "noisy", False),
+        **kit.pipeline_options(),
     )
+    result = kit.feedback(result, Path(args.out))
 
     completed = _authoring_completed(result)
     print(f"session:   {result.session_dir}")
@@ -1047,6 +1106,135 @@ def _review_llm(args: argparse.Namespace, config: Any, llm: LLMClient) -> LLMCli
         model=review.model,
         effort=review.reasoning_effort or DEFAULT_EFFORT,
     )
+
+
+class _AuthoringKit:
+    """What ``author`` and ``resume`` share: the atom reviewer, the second reviewer, and the feedback rounds."""
+
+    def __init__(self, args: argparse.Namespace, config: Any, llm: LLMClient, spec_text: str) -> None:
+        self.args, self.config, self.llm, self.spec_text = args, config, llm, spec_text
+        self.review_llm = _review_llm(args, config, llm)
+        self._second: LLMClient | None = None
+        self._second_failed = False
+
+    def reviewer(self):
+        """A fresh atom reviewer: a resumed run must not see conditions approved and then revoked."""
+        args, llm, spec_text = self.args, self.llm, self.spec_text
+        model_reviewer = ModelReviewer(self.review_llm, spec_text)
+
+        def reviewer(atom):
+            if _model_review_enabled(args):
+                return model_reviewer(atom)
+            reviewed = interactive_review_loop(
+                [atom],
+                llm=llm,
+                spec_text=spec_text,
+            )
+            return reviewed[0]
+
+        def property_progress(payload):
+            print(f"property progress: {format_property_progress(payload)}", flush=True)
+
+        reviewer.property_progress = property_progress  # type: ignore[attr-defined]
+        reviewer.schema_ready = model_reviewer.schema_ready  # type: ignore[attr-defined]
+        if _model_review_enabled(args):
+            # The model reviewer can judge several atoms, or several scopes, in one call.
+            reviewer.prefetch = model_reviewer.prefetch  # type: ignore[attr-defined]
+            reviewer.answer_permissions_batch = model_reviewer.answer_permissions_batch  # type: ignore[attr-defined]
+        return reviewer
+
+    def second_llm(self) -> LLMClient | None:
+        """The second reviewer's client, built on first use: by default a model of another family."""
+        if self._second is not None or self._second_failed:
+            return self._second
+        from autocedar.policy_audit import model_family, other_family_provider
+
+        args = self.args
+        provider = getattr(args, "audit_provider", None)
+        model = getattr(args, "audit_model", None)
+        if provider is None and model is None:
+            family = model_family(getattr(self.review_llm, "_provider", "") or self.config.provider,
+                                  getattr(self.review_llm, "_model", "") or "")
+            provider = other_family_provider({family})
+        try:
+            second = resolve_provider_config(session=SessionOverrides(
+                provider=provider or self.config.provider,
+                model=model,
+                reasoning_effort=getattr(args, "audit_effort", None),
+            ))
+            _require_provider_auth(second.provider)
+            self._second = LLMClient(provider=second.provider, model=second.model,
+                                     effort=second.reasoning_effort or DEFAULT_EFFORT)
+            print(f"second reviewer: {second.provider}:{second.model or 'default'}", flush=True)
+        except (SystemExit, Exception) as exc:
+            self._second_failed = True
+            print(f"second reviewer unavailable: {exc}", flush=True)
+        return self._second
+
+    def settle_map(self, intent_map):
+        second = self.second_llm()
+        if second is None:
+            from autocedar.corpus import AtomDecision
+
+            return AtomDecision(atom_name="intent_map", action="reject",
+                                reason="No second reviewer is available.", edit_delta={})
+        return ModelReviewer(second, self.spec_text)(intent_map)
+
+    def judge_map_objection(self, question):
+        """The second reviewer judges the writer's map objections: the writer's own family tends to agree."""
+        second = self.second_llm()
+        if second is None:
+            from autocedar.corpus import AtomDecision
+
+            return AtomDecision(atom_name="writer_map_objection", action="reject",
+                                reason="No second reviewer is available, so the map stands.", edit_delta={})
+        return ModelReviewer(second, self.spec_text)(question)
+
+    def pipeline_options(self) -> dict[str, Any]:
+        args = self.args
+        return {
+            "max_schema_gap_repairs": getattr(args, "max_schema_gap_repairs", None),
+            "max_map_rounds": getattr(args, "max_map_rounds", MAP_ROUNDS),
+            "max_property_proposals": getattr(args, "max_proposals", DEFAULT_MAX_PROPERTY_PROPOSALS),
+            "noisy": getattr(args, "noisy", False),
+            "settle_map": self.settle_map if _model_review_enabled(args) else None,
+            "judge_map_objection": self.judge_map_objection if _model_review_enabled(args) else None,
+            "parallel": max(1, getattr(args, "parallel", 1) or 1),
+        }
+
+    def feedback(self, result: Any, out: Path) -> Any:
+        """Run the feedback rounds after a run; returns the result of the last resume, or ``result``."""
+        rounds = getattr(self.args, "audit_rounds", 0) or 0
+        if rounds <= 0 or not str(getattr(result, "session_dir", "")):
+            return result
+        from autocedar.feedback import run_feedback_rounds
+
+        last = {"result": result}
+        session_id = Path(result.session_dir).name
+
+        def resume(patched: Path, resumed_out: Path):
+            spec = sorted((patched / "input").glob("*"))[0]
+            last["result"] = author_pipeline(
+                spec_path=spec,
+                output_dir=resumed_out,
+                session_id=session_id,
+                review_atom=self.reviewer(),
+                **author_hooks(self.llm, model=self.config.model, provider=self.config.provider),
+                resume_from=patched,
+                run_incremental_checks=False,
+                **self.pipeline_options(),
+            )
+            return last["result"]
+
+        final, history = run_feedback_rounds(
+            Path(result.session_dir),
+            rounds=rounds,
+            out_dir=out / "feedback",
+            resume=resume,
+            audit_llm=self.second_llm,
+        )
+        print(f"feedback: {len(history)} round(s); final session {final}")
+        return last["result"]
 
 
 def _model_review_enabled(args: argparse.Namespace) -> bool:

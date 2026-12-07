@@ -5,6 +5,140 @@ versioning while the public provider and CLI interfaces stabilize.
 
 ## Unreleased
 
+- Paths back to earlier steps. Before, only the schema could be asked to
+  change by later steps; the map, the floors and the final policy could not
+  send anything back.
+  - The condition writer may object to where the map puts its sentence
+    (`move_condition`, `drop_sentence`, `make_interpretation`,
+    `reslice_scope`). A reviewer judges the objection (`map_objection.md`);
+    an approved one changes the map, conditions that no longer belong to a
+    scope lose their approval, and the sentence is written again for its new
+    place. A rejected one tells the writer why the map stands. At most 8
+    objections per run and 2 per sentence. Records go to `writer_objections`
+    in the intent-map record. The second reviewer judges the objections
+    (`judge_map_objection`): on the IBM document, Sonnet approved all eight
+    of Sonnet's objections, among them dropping "The Registrar verifies the
+    deletion" because the schema had no field for it. A sentence a policy
+    audit named cannot be dropped, and the writer and judge are told that a
+    missing field is never a reason to drop a sentence.
+  - The schema writer no longer refuses a context field for a confirmation,
+    notice, or extra check the document requires before an action; its rule
+    against fields for what was "acknowledged" contradicted the condition
+    writer's rule that such a step needs one, so the writer could not encode
+    it. Schema completion is told that a nearby check does not write such a
+    requirement.
+  - A map the reviewer still rejects after its rounds is never used with
+    its objections open. A second reviewer (by default of the other model
+    family) reads it once with the open objections; objections it upholds
+    and AutoCedar cannot apply stop the run by name. Before, `--noisy` used
+    such a map as it was.
+  - A slice whose conditions contradict each other now names the fewest
+    conditions that still contradict (`slice_problems` in
+    `stage2/derived_boundaries.json`).
+  - `--audit-rounds N` on `author` and `resume` runs feedback rounds after
+    the run: slice contradictions, or else the findings of a policy audit by
+    the second reviewer, go back to the writer through `apply_audit`, and the
+    run resumes; it stops when the audit approves, and a last audit reports
+    the verdict on the final policy (`feedback/feedback.json`).
+    `--audit-provider`, `--audit-model` and `--audit-effort` choose the
+    second reviewer.
+- Fewer model calls for the same checks. On the IBM course-registration
+  document, about 177 of 300 calls changed nothing: 151 reviews approved,
+  and 26 repair-planner calls chose the only possible action.
+  - A model reviewer judges the atoms of one schema packet, one schema
+    completion batch, one schema repair, or one requirement's conditions in
+    one call, each on its own; any atom that changes before it is asked
+    about is reviewed again on its own.
+  - The permissions question is answered for every unmarked scope in one
+    call, with one answer per scope.
+  - When one atom fails a Cedar check of its own and the schema cannot
+    change, the atom is rewritten without a repair-planner call.
+  - `--parallel N` (default 2) writes and reviews the conditions of later
+    requirements ahead, in parallel, when no earlier open requirement shares
+    their scopes. A prefetched answer is used only when its question is
+    exactly the one the run asks (`stage2/prefetch.json` counts them).
+- In `--noisy`, unsolved map conditions are also dropped (in the direction
+  that allows less) when every source is complete but the map is not solved,
+  for example after a policy audit put a completed sentence into a new slice;
+  before, the run stopped before synthesis.
+- Least trust in the request: when the schema can hold the data a check needs
+  (a count of members, the items a user completed, a record's state), the
+  schema writer models it and the condition writer computes the check from
+  entities; a context flag is only for a fact that only the request carries.
+  A requirement for extra security on some data needs a context field that
+  records the extra check, never `true` or the usual login again.
+- The policy audit sees each scope's structure (the sentences of each slice,
+  ORed slices, whole-scope restrictions), and is told that a structure
+  problem needs `reslice_scope`: rewriting a condition cannot fix it, and an
+  OR inside one condition to get around it allows too much.
+- A system step that lists or shows the items a user acts on limits the
+  request to those items; the writer encodes the limit and the reviewer
+  rejects `true` for it (the mapper already kept such steps).
+- The policy audit can rebuild an existing scope's ways (`reslice_scope`): one
+  slice per group of sentences, the approved conditions kept. A missing scope
+  can also come with several ways (`slice_groups`). Without these, conditions
+  of different ways were joined with AND and every request had to meet all.
+- A confirmation or notice that must come before an action is a condition the
+  writer encodes with a context field, never `true` (writer and reviewer).
+- Ownership is read from the record a request changes (the resource, or that
+  record in the action's context), never from a context field that only
+  names a user, which the caller chooses (writer, reviewer, schema writer).
+- Use-case documents: a system step that shows a user a stored record gives
+  that read its own scope, and a confirmation the user must give before an
+  action is a condition of it (mapper, map review, audit `missing_scope`).
+- When a requirement has more than one approved condition for one scope, the
+  latest approved one grounds the plan; before, the first did, so a rewrite
+  approved after a rejection or audit never reached the policy. A policy
+  audit's missing requirement also revokes the approved conditions of that
+  sentence for the named scopes, so the rewrite replaces them.
+- `autocedar audit` picks an auditor of a different model family than the one
+  that reviewed the session (from `review_model` in its decisions) unless
+  `--provider` or `--model` is given, and warns when they share a family. On
+  the IBM course-registration document, twelve Sonnet audit rounds of a
+  Sonnet-written policy missed ten gaps that one gpt-6.1-sol round found
+  (among them grading only enrolled students and limits enforced at create
+  but not at update).
+- Each policy audit's findings are kept with the session (`policy_audits` in
+  the intent-map record, carried through `resume`), and the next audit checks
+  each one again: one model sample approved a condition the round before had
+  rejected. The condition writer may not return a rejected condition in other
+  words, and asks for the field a fix needs instead of reusing the declared
+  ones; the atom reviewer rejects such repeats.
+- The policy audit can add a scope the map lacks (`missing_scope`). On resume,
+  a saved map whose actions the schema lacks goes through the reviewed schema
+  repair first; before, the map failed its structure check and was rebuilt.
+- In `--noisy`, a condition that is vacuous because it tests `has f` for an
+  attribute its entity type does not declare (Cedar treats the test as false)
+  is routed to schema completion like a type error. Cedar decides per type.
+- The condition writer, atom reviewer and audit require a fact about the
+  requester carried in the request (a session) to be tied to the principal
+  (`context.session.user == principal`). A notice that must happen before an
+  action is a condition of that action. The schema writer leaves out personal
+  data no decision reads.
+- Added `autocedar audit SESSION --out PATCHED`: a whole-policy audit. Every
+  earlier review sees one piece, and Stage 3 proves the policy matches the
+  plan, not that the plan matches the document. The auditor reads the
+  document, schema, final policy, map and approved conditions together. A
+  condition it names loses its approval with the audit's reason and its
+  sentence is reopened; a requirement it names joins the map. `autocedar
+  resume PATCHED` then rewrites those parts (the writer sees the audit's
+  reasons) and builds the policy again. Findings that need a new scope or a
+  schema change are recorded only.
+- Requirements documents written as use cases: the mapper leaves out
+  sentences whose only content is a displayed message, a notification, or a
+  step of the interface, and keeps system steps that limit what a user may
+  act on. When a sentence names the check that decides a request ("if the
+  account is locked, an error is displayed"), the check is the condition. A
+  pre-condition that every section about a role states (the actor is logged
+  on) also restricts that role's scopes from text with no section of its own.
+- The condition writer and atom reviewer no longer accept a flag that records
+  a displayed message as a way around a check (`check || errorDisplayed`),
+  read a value the request supplies from context rather than the stored
+  attribute, and the reviewer rejects a condition that cannot hold, in
+  meaning, with the scope's approved conditions.
+- In `--noisy`, a map scope whose action the schema lacks goes to the
+  reviewed schema repair instead of leaving the map; it leaves only when no
+  repair is possible. Stage 2 keeps the fixed schema.
 - In `--noisy`, the permissions question is asked for each unmarked scope on
   its own. A document of extracted sentences can list every way to allow one
   action and only examples of another; one shared answer left every scope of

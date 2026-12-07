@@ -148,6 +148,32 @@ The runtime will not reorder for you.
   forms like `inGroup`, `hasAccess`, `likedItems` are fine.
 - Cedar context attributes are typed by the action, not by the
   schema globally — include them inline in the action atom.
+- A phase or state is one attribute with a fixed set of values (an enum
+  entity type or a documented set of strings), named once and used by every
+  action; do not give each action its own spelling of the same phase.
+- Prefer stored data to request flags: when a check can be computed from
+  entities (a list's members and limit, the items a user completed, the
+  record's state), model those attributes so the policy computes it, instead
+  of a context flag the caller sets.
+- When an action changes a record other than its resource (adding an item
+  to a list the user owns), put that record in the action's context with
+  its owner, so a condition can compare the owner with the principal. A
+  context field that only names a user proves nothing.
+- A value that a request supplies (the amount being entered, the new data
+  of an update) is action context, typed on that action, so a condition
+  can check the value being written. An attribute of the resource holds
+  the stored value before the request.
+- Model only what an authorization decision reads. Data a record holds but
+  no requirement decides on (a social security number, a date of birth, a
+  name) stays out of the schema: an authorization store that copies personal
+  data adds risk and decides nothing.
+- Do not add context fields that record what the system displayed (an
+  error shown, a screen opened): they describe the interface, not who may do
+  what. A confirmation the user must give, a notice that must reach the user,
+  or an extra security check the document requires before an action is
+  different: it is a fact the request must carry, so add a context field on
+  that action that records it (`deletionConfirmed`, `changeNotified`,
+  `stepUpVerified`).
 - When a requirement depends on lifecycle state, temporal state, or an
   open/closed period (for example registration open/closed, add/drop
   period, semester window, ticket open/closed), make that state

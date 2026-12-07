@@ -11,12 +11,15 @@ components are missing; they never silently produce placeholder policies.
 
 from __future__ import annotations
 
+import copy
 import datetime
 import hashlib
 import json
 import os
 import re
 import shutil
+import subprocess
+import tempfile
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -56,6 +59,7 @@ from autocedar.grounding import (
 from autocedar.intent_map import (
     GUARDED_BY_SLICE,
     IntentMap,
+    MapObjectionQuestion,
     PermissionsQuestion,
     SliceQuestion,
     atom_fits_scope,
@@ -65,6 +69,7 @@ from autocedar.intent_map import (
     condition_atom_issue,
     derive_boundary_atoms,
     describe_schema_actions,
+    safe_id,
     schema_declarations,
     schema_triples,
     _bare_action,
@@ -312,6 +317,7 @@ def _build_reviewed_intent_map(
     schema_can_grow: bool = False,
     map_rounds: int = MAP_ROUNDS,
     noisy: bool = False,
+    settle_map: AtomReviewer | None = None,
 ) -> tuple[IntentMap | None, AtomDecision | None, str]:
     """Map the document, check the map's structure, and have it reviewed.
 
@@ -329,10 +335,12 @@ def _build_reviewed_intent_map(
     schema review refuses an action, that decision stands: the scopes that need
     it leave the map, and the map reviewer is told which sentences left and why.
 
-    In noisy mode the schema is fixed, so scopes it does not declare leave the
-    map at once, and a map the reviewer still rejects after ``map_rounds``
-    rounds is used anyway if it passes the structure checks. Its open
-    objections are recorded instead of stopping the run.
+    A map the reviewer still rejects after ``map_rounds`` rounds is never
+    used with its objections open. ``settle_map``, a second reviewer
+    (normally of another model family), reads the map with the open
+    objections once: it approves the map, or names objections, which
+    AutoCedar applies when it can. Objections that remain stop the run by
+    name, as does the lack of a second reviewer.
     """
     record_path = session.base / "stage0" / "intent_map.json"
     triples = schema_triples(schema_text, cedar_path=CEDAR_PATH)
@@ -342,6 +350,16 @@ def _build_reviewed_intent_map(
         usable = prior.get("approved") or (noisy and prior.get("accepted_in_noisy_mode")) if isinstance(prior, dict) else False
         if usable and prior.get("map"):
             resumed = IntentMap.from_dict(prior["map"])
+            # A saved map can name actions the schema lacks (a policy audit adds
+            # scopes): ask the reviewed schema repair for them, as a new map does.
+            missing = resumed.missing_actions(triples)
+            if missing and extend_schema is not None:
+                extended = extend_schema(missing, _missing_action_reason(resumed, missing, source_doc))
+                if extended is not None:
+                    triples = schema_triples(extended, cedar_path=CEDAR_PATH)
+                still = resumed.missing_actions(triples)
+                if still:
+                    prior = {**prior, "left_out_on_resume": resumed.drop_scopes(still)}
             if not resumed.structure_errors(source_doc, triples):
                 # A saved map can carry scopes whose completeness was never
                 # settled (or was cleared to ask again): ask now.
@@ -390,15 +408,41 @@ def _build_reviewed_intent_map(
     last_reviewed: tuple[IntentMap, AtomDecision] | None = None
 
     def accept_unapproved(reason: str) -> tuple[IntentMap | None, AtomDecision | None, str]:
-        if not noisy or last_reviewed is None:
+        if last_reviewed is None:
             return None, None, reason
+        if settle_map is None:
+            return None, None, reason + " No second reviewer was available to settle the open objections."
         current_ok = not intent_map.structure_errors(source_doc, triples)
         chosen = intent_map if current_ok else last_reviewed[0]
-        decision = last_reviewed[1]
+        open_objections = [
+            o.get("detail") or o.get("kind") or ""
+            for o in (last_reviewed[1].edit_delta or {}).get("map_objections") or []
+        ] or [last_reviewed[1].reason or reason]
+        chosen.review_text = (
+            chosen.render(source_doc) + _left_out_note(left_out, source_doc)
+            + "\n\nAnother reviewer rejected this map, and the mapper did not settle these objections. "
+            "Judge each against the document: approve the map if none is a real problem; otherwise "
+            "name the ones that are.\n" + "\n".join(f"- {o}" for o in open_objections)
+        )
+        chosen.outline = outline
+        _, decision = _normalize_review_result(chosen, settle_map(chosen))
+        decision = _settle_left_out_objections(decision, set(left_out))
+        rounds.append({"round": "settle", "map": chosen.to_dict(), "decision": to_dict(decision)})
+        if decision.action != "approve":
+            applied, remaining = _apply_map_objections(chosen, decision, node_ids)
+            rounds[-1].update(objections_applied=applied, objections_for_mapper=remaining)
+            errors = chosen.structure_errors(source_doc, triples)
+            if remaining or errors or not applied:
+                write_json(record_path, {"approved": False, "rounds": rounds})
+                left = [o.get("detail") or o.get("kind") for o in remaining] + errors
+                return None, None, (
+                    "Stopped before atoms: the second reviewer did not settle the intent map: "
+                    + "; ".join(str(x) for x in (left or [decision.reason]))[:1500]
+                )
         record: dict[str, Any] = {
-            "approved": False,
-            "accepted_in_noisy_mode": True,
-            "open_objections": reason,
+            "approved": True,
+            "settled_by_second_reviewer": True,
+            "open_objections": open_objections,
             "map": chosen.to_dict(),
             "decision": to_dict(decision),
             "rounds": rounds,
@@ -416,18 +460,16 @@ def _build_reviewed_intent_map(
     for round_number in range(1, 2 * map_rounds + 1):
         missing = intent_map.missing_actions(triples)
         ask = [t for t in missing if t not in refused]
-        if missing and noisy:
-            refused.update(missing)
-            dropped = intent_map.drop_scopes(missing)
-            left_out.extend(dropped)
-            rounds.append({"round": round_number, "schema_lacks": [list(t) for t in missing], "left_out": dropped})
-            write_json(record_path, {"approved": False, "rounds": rounds})
-        elif missing and extend_schema is not None:
+        if missing and extend_schema is not None:
             extended = extend_schema(ask, _missing_action_reason(intent_map, ask, source_doc)) if ask else None
             if extended is not None:
                 triples = schema_triples(extended, cedar_path=CEDAR_PATH)
                 refused.update(intent_map.missing_actions(triples))
-            if extended is not None or not ask:
+            elif noisy:
+                # No repair is possible (no budget or no schema proposer): the
+                # schema stays as it is, so the scopes it lacks leave the map.
+                refused.update(missing)
+            if extended is not None or not ask or noisy:
                 dropped = intent_map.drop_scopes([t for t in missing if t in refused])
                 left_out.extend(dropped)
                 rounds.append({
@@ -452,7 +494,7 @@ def _build_reviewed_intent_map(
                     previous=intent_map,
                 )
             except Exception as exc:
-                if not noisy or last_reviewed is None:
+                if last_reviewed is None:
                     raise
                 return accept_unapproved(f"The mapper failed on a revision: {exc}")
             mapper_calls += 1
@@ -494,9 +536,10 @@ def _build_reviewed_intent_map(
                 previous=intent_map,
             )
         except Exception as exc:
-            # Noisy mode keeps the last reviewed map rather than losing the run
-            # to one failed revision call (a long map can outlast the deadline).
-            if not noisy:
+            # The last reviewed map goes to the second reviewer rather than
+            # losing the run to one failed revision call (a long map can
+            # outlast the deadline).
+            if last_reviewed is None:
                 raise
             return accept_unapproved(f"The mapper failed on a revision: {exc}")
         mapper_calls += 1
@@ -618,6 +661,25 @@ def _settle_unmarked_scopes(
         return None
     groups = [[scope] for scope in unmarked] if per_scope else [unmarked]
     answers: list[dict[str, Any]] = []
+    batch = getattr(review_atom, "answer_permissions_batch", None)
+    if per_scope and len(unmarked) > 1 and callable(batch):
+        # A model reviewer answers every scope in one call, each on its own.
+        try:
+            by_scope = batch(PermissionsQuestion(scopes=unmarked, outline=intent_map.outline))
+        except Exception:
+            by_scope = {}
+        for scope in unmarked:
+            decision = by_scope.get(scope.id)
+            if decision is None:
+                continue
+            scope.exhaustive = decision.action == "approve"
+            answers.append({
+                "complete": scope.exhaustive,
+                "answered_by": "model",
+                "reason": decision.reason or (decision.edit_delta or {}).get("model_review", ""),
+                "scope_ids": [scope.id],
+            })
+        groups = [[scope] for scope in unmarked if scope.exhaustive is None]
     for group in groups:
         question = PermissionsQuestion(scopes=group, outline=intent_map.outline)
         _, decision = _normalize_review_result(question, review_atom(question))
@@ -732,6 +794,9 @@ def author(
     map_intent: IntentMapper | None = None,
     max_map_rounds: int = MAP_ROUNDS,
     noisy: bool = False,
+    settle_map: AtomReviewer | None = None,
+    judge_map_objection: AtomReviewer | None = None,
+    parallel: int = 1,
 ) -> AuthorResult:
     """End-to-end Stage-1-through-2.5 pipeline.
 
@@ -752,11 +817,22 @@ def author(
     keyword-selected source nodes as before.
 
     ``noisy`` is for documents in which some sentences may not be requirements.
-    The schema is built once and then fixed, a map still rejected after its
-    rounds is used if it passes the structure checks, and a requirement that
-    gets no approved atom is dropped in the direction that allows less
+    The schema is built once and then fixed, and a requirement that gets no
+    approved atom is dropped in the direction that allows less
     (``IntentMap.drop_unsolved``) instead of stopping the run. Every dropped
     requirement and its reason goes to ``stage2/dropped_requirements.json``.
+
+    ``settle_map`` is a second reviewer, normally of another model family: a
+    map still rejected after its rounds goes to it once with the open
+    objections, and the run stops if they stay open.
+
+    ``judge_map_objection`` judges the condition writer's objections to the
+    map; it should not share the writer's model family, which tends to agree
+    with the writer. Without it, ``review_atom`` judges them.
+
+    ``parallel`` above 1 writes and reviews the conditions of up to that many
+    later requirements ahead, in parallel, on the map path. A prefetched
+    answer is used only when its question is exactly the one the loop asks.
     """
     spec_path = Path(spec_path)
     output_dir = Path(output_dir)
@@ -790,6 +866,10 @@ def author(
     # is not repaired again, which would loop.
     repaired_support: set[tuple[str, ...]] = set()
     schema_gap_repair_limit = 0 if noisy else max_schema_gap_repairs
+    # The map may still ask for actions the schema lacks, in noisy mode too: a
+    # scope the document describes must not leave the map only because Stage 1
+    # missed its action. The reviewed schema repair decides each request.
+    map_schema_gap_limit = max_schema_gap_repairs
 
     session.write_input_spec(spec_text, filename=spec_path.name)
     if resume_from:
@@ -947,6 +1027,7 @@ def author(
                     attach_source_ids(atom, packet.node_ids())
                     for atom in propose_schema_atoms(packet_text)
                 ]
+            _prefetch_reviews(review_atom, [a for a in proposed_atoms if a.name not in approved_schema_names])
             for atom_index, atom in enumerate(proposed_atoms):
                 save_schema_checkpoint(packet.id, proposed_atoms[atom_index:])
                 schema_atoms.append(atom)
@@ -1106,7 +1187,7 @@ def author(
         def extend_schema_for_map(missing: list[tuple[str, str, str]], reason: str) -> str | None:
             nonlocal schema_text, schema_gap_repair_count
             if propose_schema_atoms is None or _schema_gap_budget_spent(
-                schema_gap_repair_limit, schema_gap_repair_count
+                map_schema_gap_limit, schema_gap_repair_count
             ):
                 return None
             gap = {
@@ -1149,9 +1230,10 @@ def author(
             resume_from=Path(resume_from) if resume_from else None,
             extend_schema=extend_schema_for_map,
             schema_can_grow=propose_schema_atoms is not None
-            and not _schema_gap_budget_spent(schema_gap_repair_limit, schema_gap_repair_count),
+            and not _schema_gap_budget_spent(map_schema_gap_limit, schema_gap_repair_count),
             map_rounds=max_map_rounds,
             noisy=noisy,
+            settle_map=settle_map,
         )
         if intent_map is None:
             _write_stage0_artifacts(
@@ -1242,6 +1324,14 @@ def author(
     node_attempts: dict[str, int] = {}
     late_completion_tried: set[str] = set()
     node_decision_start: dict[str, int] = {}
+    writer_objections_left = MAX_WRITER_OBJECTIONS
+    writer_objection_counts: dict[str, int] = {}
+    prefetcher = (
+        _ConditionPrefetcher(parallel, propose_property_atom, review_atom, schema_path,
+                             session.base / "stage2" / "slice_safety_prefetch")
+        if parallel > 1 and intent_map is not None and propose_property_atom is not None
+        else None
+    )
 
     def packet_for(node: Any, step: int) -> Any:
         if intent_map is not None:
@@ -1328,6 +1418,22 @@ def author(
                 property_frontier_exhausted = not unresolved_node_ids
                 break
             node_decision_start.setdefault(active_property_node.id, len(decisions2))
+            if prefetcher is not None:
+                prefetcher.top_up(
+                    frontier=property_frontier_nodes,
+                    open_ids={
+                        node.id for node in property_frontier_nodes
+                        if node.id not in completed_property_node_ids and node.id not in unresolved_node_ids
+                        and (node.id not in node_decision_start or node is active_property_node)
+                    },
+                    active=active_property_node,
+                    intent_map=intent_map,
+                    packet_for=lambda node: packet_for(node, 0).to_prompt_text(include_review_context=False),
+                    schema_text=schema_text,
+                    decisions_for=lambda node: _policy_audit_decisions(decisions2, node.id),
+                    approved=plan.properties,
+                    taken=approved_property_names,
+                )
             pending_property_atoms = []
             _notify_property_progress(
                 review_atom,
@@ -1347,15 +1453,118 @@ def author(
             property_context_packets.append(active_packet)
             session.write_stage0_context_packet(active_packet.id, active_packet.to_dict())
             active_spec_text = active_packet.to_prompt_text(include_review_context=False)
-            proposal_result = propose_property_atom(
-                active_spec_text,
-                str(schema_path),
-                plan.properties,
+            proposal_decisions = (
                 decisions2
                 if intent_map is None
-                else decisions2[node_decision_start.get(active_property_node.id, 0):],
+                else _policy_audit_decisions(decisions2, active_property_node.id)
+                + decisions2[node_decision_start.get(active_property_node.id, 0):]
             )
+            proposal_result = (
+                prefetcher.take(
+                    active_property_node.id,
+                    _proposal_key(active_spec_text, schema_text, proposal_decisions),
+                )
+                if prefetcher is not None
+                else None
+            )
+            if proposal_result is None:
+                proposal_result = propose_property_atom(
+                    active_spec_text,
+                    str(schema_path),
+                    plan.properties,
+                    proposal_decisions,
+                )
             proposed = _normalize_property_proposals(proposal_result)
+            objection = getattr(proposal_result, "map_objection", None) if intent_map is not None else None
+            if objection:
+                # The writer says the map puts this sentence in the wrong place.
+                # A reviewer judges it; an approved objection changes the map,
+                # and the sentence is written again for its new place.
+                node_id = active_property_node.id
+                audited = _policy_audit_decisions(decisions2, node_id)
+                if objection.get("kind") in {"drop_sentence", "make_interpretation"} and audited:
+                    # The auditor read the final policy against the document and
+                    # found this sentence a requirement: the writer cannot drop it.
+                    decisions2.append(AtomDecision(
+                        atom_name=f"writer_map_objection:{node_id}",
+                        action="reject",
+                        reason="The map stands: a policy audit found this sentence is a requirement "
+                        "of the policy (" + " ".join((d.reason or "")[:300] for d in audited[-2:])
+                        + "). Write the condition for the map as it is, and ask for the field it needs.",
+                        edit_delta={"stage": "stage2_writer_map_objection", "source_node_ids": [node_id],
+                                    "objection": objection},
+                    ))
+                    changed = False
+                elif writer_objections_left <= 0 or writer_objection_counts.get(node_id, 0) >= 2:
+                    decisions2.append(AtomDecision(
+                        atom_name=f"writer_map_objection:{node_id}",
+                        action="reject",
+                        reason="The map stands: no more map objections are considered for this "
+                        "requirement. Write the condition for the map as it is.",
+                        edit_delta={"stage": "stage2_writer_map_objection", "source_node_ids": [node_id],
+                                    "objection": objection},
+                    ))
+                    changed = False
+                else:
+                    writer_objections_left -= 1
+                    writer_objection_counts[node_id] = writer_objection_counts.get(node_id, 0) + 1
+                    changed, objection_decision, left_map = _judge_writer_objection(
+                        intent_map=intent_map,
+                        objection=objection,
+                        node=active_property_node,
+                        source_doc=source_doc,
+                        schema_text=schema_text,
+                        review_atom=judge_map_objection or review_atom,
+                        index=MAX_WRITER_OBJECTIONS - writer_objections_left,
+                    )
+                    decisions2.append(objection_decision)
+                session.write_stage2_decisions(decisions2)
+                if changed:
+                    affected = {node_id, *left_map}
+                    live = {atom.name for atom in intent_map.grounding(plan.properties).values()}
+                    stale = [
+                        atom for atom in plan.properties
+                        if atom.constraint_type == "condition" and atom.name not in live
+                        and set(atom_source_ids(atom)) & affected
+                    ]
+                    for atom in stale:
+                        plan.properties.remove(atom)
+                        approved_property_names.discard(atom.name)
+                        decisions2.append(AtomDecision(
+                            atom_name=atom.name,
+                            action="reject",
+                            reason="The intent map changed after the writer's objection: this condition "
+                            "no longer belongs to any scope of its requirement.",
+                            edit_delta={"stage": "stage2_writer_map_objection",
+                                        "source_node_ids": atom_source_ids(atom)},
+                        ))
+                    session.write_stage2_approved_atoms(plan.properties)
+                    session.write_stage2_decisions(decisions2)
+                    record_path = session.base / "stage0" / "intent_map.json"
+                    record = _read_json(record_path, {})
+                    record["map"] = intent_map.to_dict()
+                    record.setdefault("writer_objections", []).append(
+                        {"node_id": node_id, "objection": objection, "left_the_map": sorted(left_map),
+                         "revoked": [a.name for a in stale]},
+                    )
+                    write_json(record_path, record)
+                    property_frontier_nodes = [
+                        source_doc.by_id[n] for n in intent_map.condition_node_ids(source_doc)
+                        if intent_map.scopes_for_node(n)
+                    ]
+                    frontier_ids = [node.id for node in property_frontier_nodes]
+                    property_frontier_total = len(property_frontier_nodes)
+                    property_frontier_index = {
+                        node.id: index for index, node in enumerate(property_frontier_nodes, start=1)
+                    }
+                    completed_property_node_ids.difference_update(affected - {node_id})
+                    pending_property_atoms = []
+                    active_packet = None
+                    active_spec_text = ""
+                    if node_id not in frontier_ids:
+                        completed_property_node_ids.discard(node_id)
+                        active_property_node = None
+                    continue
             fingerprint = hashlib.sha256(json.dumps({
                 "source": active_property_node.id,
                 "schema": schema_text,
@@ -1388,6 +1597,16 @@ def author(
                 for atom in proposed
             )
             save_property_checkpoint()
+            if intent_map is not None:
+                _prefetch_bundle_reviews(
+                    review_atom,
+                    [atom for atom, _ in pending_property_atoms],
+                    intent_map=intent_map,
+                    node=active_property_node,
+                    approved=plan.properties,
+                    schema_path=schema_path,
+                    workdir=session.base / "stage2" / "slice_safety_batch",
+                )
             _notify_property_progress(
                 review_atom,
                 event="bundle_proposed",
@@ -1636,7 +1855,7 @@ def author(
                     intent_map, current_atom, active_property_node, plan.properties, schema_path,
                     session.base / "stage2" / "slice_safety",
                 )
-            field_error = _undeclared_field_error(current_atom) if noisy else ""
+            field_error = _undeclared_field_error(current_atom, schema_text) if noisy else ""
             field_note = ""
             if (
                 field_error
@@ -1658,7 +1877,10 @@ def author(
                     review_atom=review_atom,
                     propose_schema_atoms=propose_schema_atoms,
                     nodes=[active_property_node.id],
-                    note=field_error,
+                    note=" ".join([field_error, *(
+                        "A policy audit found the declared fields cannot express this requirement: " + (d.reason or "")
+                        for d in _policy_audit_decisions(decisions2, active_property_node.id)
+                    )]),
                 )
                 if completed_schema != schema_text:
                     schema_text = completed_schema
@@ -1679,15 +1901,43 @@ def author(
                 session.write_stage2_decisions([*decisions2, decision])
                 save_property_checkpoint(retry_atom=current_atom, pending_decision=decision)
                 reason = decision.reason or "Rejected during HITL property review"
-                repair_plan = plan_property_repair(
-                    active_spec_text,
-                    str(schema_path),
-                    current_atom,
-                    decision,
-                    plan.properties,
-                    schema_text,
-                    list(current_atom.symbolic_verification_log),
+                schema_cannot_change = intent_map is not None and (
+                    _schema_gap_budget_spent(schema_gap_repair_limit, schema_gap_repair_count)
+                    or (active_property_node is not None and active_property_node.id in schema_refusals)
                 )
+                if (
+                    schema_cannot_change
+                    and not reason.startswith("Model review")
+                    and _only_single_atom_failures(list(current_atom.symbolic_verification_log))
+                ):
+                    # A Cedar check of this atom alone failed and the schema
+                    # cannot change: rewriting the atom is the only repair.
+                    refusal = schema_refusals.get(active_property_node.id, "") if active_property_node else ""
+                    fixed = (
+                        f"The schema review refused to add what this atom needs: {refusal} "
+                        "The schema will not change for this requirement."
+                        if refusal
+                        else "The schema is fixed: it cannot gain entities, attributes, or "
+                        "context fields."
+                    )
+                    repair_plan = PropertyRepairPlan(
+                        action="repair_current_property",
+                        reason="A Cedar check of this atom failed.",
+                        repair_instruction=(
+                            f"{fixed} Rewrite the atom using only what the schema already declares. {reason}"
+                            if "type-correct: FAILED" in reason else reason
+                        ),
+                    )
+                else:
+                    repair_plan = plan_property_repair(
+                        active_spec_text,
+                        str(schema_path),
+                        current_atom,
+                        decision,
+                        plan.properties,
+                        schema_text,
+                        list(current_atom.symbolic_verification_log),
+                    )
                 refusal = (
                     schema_refusals.get(active_property_node.id, "")
                     if active_property_node is not None
@@ -2140,8 +2390,16 @@ def author(
             active_spec_text = ""
     property_frontier_exhausted = all(node.id in completed_property_node_ids for node in property_frontier_nodes)
     save_property_checkpoint()
+    if prefetcher is not None:
+        prefetcher.close()
+        write_json(session.base / "stage2" / "prefetch.json", prefetcher.stats)
     dropped_requirements: list[dict[str, Any]] = []
-    if noisy and intent_map is not None and not property_frontier_exhausted:
+    # A source can be complete while its map is not solved (a policy audit can
+    # put a completed sentence into a new slice or scope): drop the unsolved
+    # part then too, in the direction that allows less, instead of stopping.
+    if noisy and intent_map is not None and (
+        not property_frontier_exhausted or not intent_map.status(plan.properties)["root_solved"]
+    ):
         node_text = {node.id: node.text for node in source_doc.nodes}
         give_up_reasons = {
             d.edit_delta.get("source_node_ids", [""])[0]: d.reason
@@ -2255,10 +2513,17 @@ def author(
         status = intent_map.status(plan.properties)
         write_json(session.base / "stage2" / "map_status.json", status)
         derived, derive_issues = derive_boundary_atoms(intent_map, plan.properties, cedar_path=CEDAR_PATH)
-        derive_issues += _dead_slice_floors(derived, schema_path, session.base / "stage2" / "derived")
+        slice_problems = _dead_slice_floors(
+            derived, schema_path, session.base / "stage2" / "derived",
+            intent_map=intent_map, approved=plan.properties,
+        )
+        derive_issues += [p["detail"] for p in slice_problems]
         write_json(session.base / "stage2" / "derived_boundaries.json", {
             "atoms": [to_dict(a) for a in derived],
             "issues": derive_issues,
+            # Each problem names the conditions that cause it, so the run's
+            # feedback loop can send them back to the writer.
+            "slice_problems": slice_problems,
         })
         if not status["root_solved"] or derive_issues:
             _write_stage0_artifacts(
@@ -2633,6 +2898,14 @@ def _map_completion_blocker(intent_map: IntentMap, node: Any, approved: list[Pro
     )
 
 
+def _policy_audit_decisions(decisions: list[AtomDecision], node_id: str) -> list[AtomDecision]:
+    """Earlier policy-audit findings on this sentence, which a resumed run must show its writer."""
+    return [
+        d for d in decisions
+        if (d.edit_delta or {}).get("policy_audit") and node_id in ((d.edit_delta or {}).get("source_ids") or [])
+    ]
+
+
 def _attempts_exhausted(attempts: dict[str, int], node: Any) -> bool:
     attempts[node.id] = attempts.get(node.id, 0) + 1
     return attempts[node.id] >= MAX_CONDITION_ATTEMPTS
@@ -2703,16 +2976,36 @@ def _check_safety_in_slice(
         atom.symbolic_verified = not any("FAILED" in line for line in atom.symbolic_verification_log)
 
 
-def _dead_slice_floors(derived: list[PropertyAtom], schema_path: Path, workdir: Path) -> list[str]:
-    """Slices whose conditions contradict each other, or that can raise a runtime error."""
-    problems: list[str] = []
+def _dead_slice_floors(
+    derived: list[PropertyAtom],
+    schema_path: Path,
+    workdir: Path,
+    *,
+    intent_map: IntentMap | None = None,
+    approved: list[PropertyAtom] | None = None,
+) -> list[dict[str, Any]]:
+    """Slices whose conditions contradict each other, or that can raise a runtime error.
+
+    For a contradiction, the problem names the fewest approved conditions that
+    still contradict each other (each is left out in turn and kept out when
+    the rest still contradict), so the feedback loop rewrites those, not the
+    whole slice. A runtime error names every condition of the slice.
+    """
+    problems: list[dict[str, Any]] = []
     workdir.mkdir(parents=True, exist_ok=True)
-    for atom in derived:
-        if atom.constraint_type != "floor":
-            continue
-        path = workdir / f"{atom.name}.cedar"
-        path.write_text(atom.reference_cedar)
-        denies, output = _run_symcc(
+    members: dict[str, tuple[Any, list[PropertyAtom]]] = {}
+    if intent_map is not None:
+        grounded = intent_map.grounding(approved or [])
+        for scope in intent_map.scopes:
+            for sl in intent_map.scope_slices(scope.id):
+                atoms = [grounded[(n, scope.id)] for n in intent_map.slice_conditions(sl.id)
+                         if (n, scope.id) in grounded]
+                members[f"floor__{safe_id(scope.id)}__{safe_id(sl.id)}"] = (scope, atoms)
+
+    def denies_all(atom: PropertyAtom, cedar: str, tag: str) -> tuple[bool, str]:
+        path = workdir / f"{atom.name}{tag}.cedar"
+        path.write_text(cedar)
+        return _run_symcc(
             str(schema_path),
             atom.principal_types[0],
             atom.action,
@@ -2720,17 +3013,35 @@ def _dead_slice_floors(derived: list[PropertyAtom], schema_path: Path, workdir: 
             "always-denies",
             ["--policies", str(path)],
         )
+
+    for atom in derived:
+        if atom.constraint_type != "floor":
+            continue
+        scope, atoms = members.get(atom.name, (None, []))
+        denies, output = denies_all(atom, atom.reference_cedar, "")
         if _is_symcc_tool_error(output):
-            problems.append(f"{atom.name}: the verifier could not check this slice: {output[:300]}")
+            problems.append({"floor": atom.name, "kind": "tool_error", "atoms": [],
+                             "detail": f"{atom.name}: the verifier could not check this slice: {output[:300]}"})
         elif denies:
-            problems.append(
-                f"{atom.name}: its conditions contradict each other, so no request of "
-                "this slice can be allowed.",
-            )
+            core = list(atoms)
+            for candidate in list(core):
+                rest = [a for a in core if a is not candidate]
+                if not rest or scope is None:
+                    continue
+                still, out = denies_all(atom, merge_conditions(scope, rest, cedar_path=CEDAR_PATH), "__core")
+                if still and not _is_symcc_tool_error(out):
+                    core = rest
+            names = [a.name for a in core]
+            problems.append({
+                "floor": atom.name, "kind": "contradiction", "atoms": names,
+                "detail": f"{atom.name}: its conditions contradict each other, so no request of "
+                "this slice can be allowed" + (f" ({', '.join(names)} cannot all hold)." if names else "."),
+            })
         safety = _check_never_errors(atom, str(schema_path), workdir)
         if not safety.passed:
-            problems.append(f"{atom.name}: its conditions together can raise a runtime error: "
-                            f"{safety.detail[:300]}")
+            problems.append({"floor": atom.name, "kind": "runtime_error", "atoms": [a.name for a in atoms],
+                             "detail": f"{atom.name}: its conditions together can raise a runtime error: "
+                                       f"{safety.detail[:300]}"})
     return problems
 
 
@@ -3008,6 +3319,7 @@ def _repair_schema_gap_and_validate(
 
     _notify_review_stage(review_atom, "Schema repair review", len(proposed_atoms))
     approved_repairs = [_load_stage1_atom(item) for item in repair_record["approved_atoms"]]
+    _prefetch_reviews(review_atom, proposed_atoms[len(repair_record["decisions"]):])
     for atom in proposed_atoms[len(repair_record["decisions"]):]:
         reviewed_atom, decision = _normalize_review_result(atom, review_atom(atom))
         repair_record["decisions"].append(to_dict(decision))
@@ -3177,6 +3489,12 @@ def _complete_schema_for_map(
         proposed = [attach_source_ids(atom, batch) for atom in propose_schema_atoms(request)]
         record: dict[str, Any] = {"requirements": batch, "proposed": [to_dict(a) for a in proposed],
                                   "decisions": [], "added": [], "skipped": []}
+        # Each field is still added on its own, after Cedar validates the
+        # schema with it; only the review of the batch's fields is one call.
+        _prefetch_reviews(review_atom, [
+            a for a in proposed
+            if isinstance(a, AttributeAtom) or (isinstance(a, ActionAtom) and _bare_action_name(a.name) in actions)
+        ])
         for atom in proposed:
             if isinstance(atom, ActionAtom) and _bare_action_name(atom.name) not in actions:
                 record["skipped"].append({"atom": atom.name, "why": "new action"})
@@ -3210,12 +3528,49 @@ def _complete_schema_for_map(
 _UNDECLARED_FIELD = re.compile(r"attribute\s+`[^`]+`.*?not\s+found|unknown attribute|has no attribute", re.S)
 
 
-def _undeclared_field_error(atom: PropertyAtom) -> str:
-    """The type-check failure of an atom that used a field the schema lacks, if any."""
-    for line in atom.symbolic_verification_log or []:
-        line = str(line)
+def _undeclared_has_fields(cedar: str, schema_text: str) -> list[str]:
+    """Attributes that ``X has f`` tests in ``cedar`` but X's type does not declare.
+
+    Cedar answers per entity type: reading ``X.f`` in the same scope fails with
+    "not found" exactly when X's type has no attribute ``f``.
+    """
+    head = re.match(r"\s*(permit|forbid)\s*\(.*?\)\s*(?=when|unless)", cedar, re.S)
+    tests = re.findall(r"([A-Za-z_][A-Za-z0-9_.]*)\s+has\s+([A-Za-z_][A-Za-z0-9_]*)", cedar)
+    if head is None or not tests:
+        return []
+    missing: list[str] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        schema_file = Path(tmp) / "schema.cedarschema"
+        schema_file.write_text(schema_text)
+        for receiver, field_name in dict.fromkeys(tests):
+            probe = Path(tmp) / "probe.cedar"
+            probe.write_text(f"{head.group(0)} when {{ {receiver}.{field_name} == {receiver}.{field_name} }};\n")
+            result = subprocess.run(
+                [CEDAR_PATH, "validate", "--schema", str(schema_file), "--policies", str(probe)],
+                capture_output=True, text=True, timeout=60,
+            )
+            if result.returncode != 0 and _UNDECLARED_FIELD.search(result.stdout + result.stderr):
+                missing.append(f"{receiver}.{field_name}")
+    return missing
+
+
+def _undeclared_field_error(atom: PropertyAtom, schema_text: str = "") -> str:
+    """The type-check failure of an atom that used a field the schema lacks, if any.
+
+    Cedar does not reject ``e has f`` for an attribute ``f`` the schema never
+    declares: the test is false, so the condition is vacuous instead. That is
+    the same missing field, so it is reported the same way.
+    """
+    log = [str(line) for line in atom.symbolic_verification_log or []]
+    for line in log:
         if "type-correct: FAILED" in line and _UNDECLARED_FIELD.search(line):
             return line[:1500]
+    if schema_text and any("vacuous" in line or "never matches" in line for line in log):
+        missing = _undeclared_has_fields(atom.reference_cedar or "", schema_text)
+        if missing:
+            return ("The condition tests `has " + "`, `has ".join(missing) + "`, but the schema declares no such "
+                    "attribute, so the test is always false and the condition never holds. The schema needs the "
+                    "field: " + ", ".join(missing) + ".")
     return ""
 
 
@@ -3302,7 +3657,12 @@ def _schema_completion_spec(
         "attribute(s). Do not add entity types or actions, and do not repeat "
         "what the schema already declares. Use types the schema already has. "
         "If a requirement can be written with the declared fields, propose "
-        "nothing for it. Return an empty list if nothing is missing.\n"
+        "nothing for it. Declared fields write a requirement only when they "
+        "record what it requires: a nearby check does not count (a notice is "
+        "not the openness of the items it concerns). A confirmation, notice, or "
+        "extra security check that must come before an action needs a context "
+        "field on that action that records it. Return an empty list if nothing "
+        "is missing.\n"
         "</schema_completion>\n"
     )
 
@@ -3419,6 +3779,256 @@ def _normalize_review_result(atom: Any, review_result: Any) -> tuple[Any, AtomDe
         "review_atom must return AtomDecision or an object with "
         "`atom` and `decision: AtomDecision` fields",
     )
+
+
+def _prefetch_reviews(review_atom: AtomReviewer, atoms: list[Any]) -> None:
+    """Let a reviewer that can judge several atoms in one call do so before they are asked one by one."""
+    prefetch = getattr(review_atom, "prefetch", None)
+    if callable(prefetch) and len(atoms) > 1:
+        prefetch(list(atoms))
+
+
+def _prefetch_bundle_reviews(
+    review_atom: AtomReviewer,
+    atoms: list[PropertyAtom],
+    *,
+    intent_map: IntentMap,
+    node: Any,
+    approved: list[PropertyAtom],
+    schema_path: Path,
+    workdir: Path,
+) -> None:
+    """Review a requirement's condition atoms (one per scope) in one call.
+
+    Copies of the atoms get the same checks the loop runs before review, so
+    each stored review is for the atom exactly as the loop later asks about
+    it; an atom whose checks come out differently is reviewed on its own.
+    """
+    if not callable(getattr(review_atom, "prefetch", None)) or len(atoms) < 2:
+        return
+    copies = []
+    for atom in atoms:
+        c = copy.deepcopy(atom)
+        symbolic_verify_atom(c, str(schema_path), prior_atoms=approved)
+        _check_against_map(intent_map, c, node)
+        _check_safety_in_slice(intent_map, c, node, approved, schema_path, workdir)
+        copies.append(c)
+    _prefetch_reviews(review_atom, copies)
+
+
+# Cedar checks of one atom on its own: when one fails and the schema cannot
+# change, the only repair is to rewrite that atom, so no planner call is needed.
+_SINGLE_ATOM_CHECKS = {
+    "type-correct", "typed-scope", "condition-shape", "identity-consistency", "satisfiable",
+    "never-errors", "match-vacuity", "match-broadness", "map-scope", "sugar-universal",
+}
+
+
+def _only_single_atom_failures(log: list[str]) -> bool:
+    failed = [line.split(":", 1)[0].strip() for line in log if "FAILED" in line]
+    return bool(failed) and all(name in _SINGLE_ATOM_CHECKS for name in failed)
+
+
+MAX_WRITER_OBJECTIONS = 8
+
+_STEP_ID = re.compile(r"\.step\d+")
+
+
+def _proposal_key(packet_text: str, schema_text: str, decisions: list[AtomDecision]) -> str:
+    """Everything a condition proposal depends on; the packet's step number is only a label."""
+    payload = json.dumps({
+        "packet": _STEP_ID.sub("", packet_text),
+        "schema": schema_text,
+        "decisions": [to_dict(d) for d in decisions],
+    }, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+class _ConditionPrefetcher:
+    """Writes and reviews the next requirements' conditions while the loop works on the current one.
+
+    Stage 2 asks for one requirement at a time, and nearly all its time is
+    model calls. A requirement whose scopes no earlier open requirement
+    shares gets the same packet now as when the loop reaches it, so its
+    proposal (and the review of each atom) can be made ahead, in parallel.
+    The loop uses a prefetched proposal only when everything it depends on
+    (packet, schema, earlier decisions) is exactly what the loop would send,
+    and a prefetched review only for the identical atom under the same
+    schema; anything else is asked again. So the run sees the same answers
+    to the same questions, sooner.
+    """
+
+    def __init__(self, workers: int, propose: Any, review_atom: AtomReviewer, schema_path: Path, workdir: Path):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="autocedar-prefetch")
+        self.workers = workers
+        self.propose = propose
+        self.review_atom = review_atom
+        self.schema_path = schema_path
+        self.workdir = workdir
+        self.jobs: dict[str, tuple[str, Any]] = {}
+        self.done: set[str] = set()
+        self.stats = {"submitted": 0, "used": 0, "discarded": 0}
+
+    def _job(self, node: Any, packet_text: str, decisions: list[AtomDecision], intent_map: IntentMap,
+             approved: list[PropertyAtom], taken: set[str]) -> Any:
+        result = self.propose(packet_text, str(self.schema_path), approved, decisions)
+        try:
+            proposed = _normalize_property_proposals(result)
+            if proposed and not getattr(result, "map_objection", None) and callable(
+                    getattr(self.review_atom, "prefetch", None)):
+                copies = []
+                for atom in proposed:
+                    c = attach_source_ids(_ground_in_condition(copy.deepcopy(atom), node, set(taken)), [node.id])
+                    symbolic_verify_atom(c, str(self.schema_path), prior_atoms=approved)
+                    _check_against_map(intent_map, c, node)
+                    _check_safety_in_slice(intent_map, c, node, approved, self.schema_path,
+                                           self.workdir / f"p{node.ordinal:04d}")
+                    copies.append(c)
+                self.review_atom.prefetch(copies, minimum=1)
+        except Exception:
+            pass  # the loop reviews on its own what was not stored
+        return result
+
+    def top_up(self, *, frontier: list[Any], open_ids: set[str], active: Any, intent_map: IntentMap,
+               packet_for: Callable[[Any], str], schema_text: str, decisions_for: Callable[[Any], list[AtomDecision]],
+               approved: list[PropertyAtom], taken: set[str]) -> None:
+        busy = sum(1 for _, f in self.jobs.values() if not f.done())
+        if busy >= self.workers:
+            return
+        seen_scopes: set[str] = set()
+        for node in frontier:
+            if node.id not in open_ids:
+                continue
+            scopes = {sc.id for sc in intent_map.scopes_for_node(node.id)}
+            independent = not (scopes & seen_scopes)
+            seen_scopes |= scopes
+            if node is active or node.id in self.jobs or node.id in self.done or not independent:
+                continue
+            decisions = decisions_for(node)
+            packet_text = packet_for(node)
+            key = _proposal_key(packet_text, schema_text, decisions)
+            future = self.pool.submit(self._job, node, packet_text, decisions, intent_map,
+                                      list(approved), set(taken))
+            self.jobs[node.id] = (key, future)
+            self.stats["submitted"] += 1
+            busy += 1
+            if busy >= self.workers:
+                return
+
+    def take(self, node_id: str, key: str) -> Any:
+        """The prefetched proposal for this node if it was made from exactly this input, else None."""
+        self.done.add(node_id)
+        job = self.jobs.pop(node_id, None)
+        if job is None:
+            return None
+        made_for, future = job
+        try:
+            result = future.result()
+        except Exception:
+            result = None
+        if made_for != key or result is None:
+            self.stats["discarded"] += 1
+            return None
+        self.stats["used"] += 1
+        return result
+
+    def close(self) -> None:
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _scope_lines(intent_map: IntentMap, scope_ids: list[str], text: dict[str, str]) -> list[str]:
+    lines: list[str] = []
+    for sid in dict.fromkeys(scope_ids):
+        scope = intent_map.scope_by_id.get(sid)
+        if scope is None:
+            continue
+        lines.append(f"Scope {scope.id}: {scope.principal_type} / {_bare_action_name(scope.action)} / "
+                     f"{scope.resource_type} (its slices are ORed; the sentences of one slice are ANDed)")
+        for sl in intent_map.scope_slices(sid):
+            lines.append(f"  Slice {sl.id}: {sl.summary}")
+            lines.extend(f"    - [{n}] {text.get(n, '?')}" for n in intent_map.slice_conditions(sl.id))
+        for n in intent_map.restrictions(sid):
+            lines.append(f"  Restricts every request: [{n}] {text.get(n, '?')}")
+    return lines
+
+
+def _judge_writer_objection(
+    *,
+    intent_map: IntentMap,
+    objection: dict[str, Any],
+    node: Any,
+    source_doc: Any,
+    schema_text: str,
+    review_atom: AtomReviewer,
+    index: int,
+) -> tuple[bool, AtomDecision, list[str]]:
+    """Have the condition writer's objection to the map judged, and apply it when approved.
+
+    Returns (changed, decision, sentences that left the map). The map changes
+    only when the reviewer approves and the changed map passes the structure
+    checks; otherwise the decision tells the writer why the map stands.
+    """
+    text = {n.id: n.text for n in source_doc.nodes}
+    node_ids = set(text)
+    kind = objection.get("kind", "")
+    objection = {**objection, "node_id": node.id}
+    sentence = intent_map.condition(node.id)
+    placement = [
+        f"condition of slice {sl.id} of scope {sl.scope_id}"
+        for sl in intent_map.slices if sentence is not None and sl.id in sentence.slice_ids
+    ] + [f"restricts every request of scope {sid}" for sid in (sentence.restricts_scope_ids if sentence else [])]
+    touched = [s.id for s in intent_map.scopes_for_node(node.id)]
+    touched += list(objection.get("restricts_scope_ids") or [])
+    touched += [intent_map.slice_by_id[i].scope_id for i in objection.get("slice_ids") or [] if i in intent_map.slice_by_id]
+    if objection.get("scope_id"):
+        touched.append(objection["scope_id"])
+
+    def refused(reason: str) -> tuple[bool, AtomDecision, list[str]]:
+        return False, AtomDecision(
+            atom_name=f"writer_map_objection:{node.id}",
+            action="reject",
+            reason=reason,
+            edit_delta={"stage": "stage2_writer_map_objection", "source_node_ids": [node.id],
+                        "objection": objection},
+        ), []
+
+    groups = [[n for n in g if n in node_ids] for g in objection.get("slice_groups") or []]
+    groups = [g for g in groups if g]
+    if kind == "reslice_scope" and (objection.get("scope_id") not in intent_map.scope_by_id or not groups):
+        return refused("The map stands: a reslice needs an existing scope id and its groups of sentences. "
+                       "Write the condition for the map as it is.")
+    trial = IntentMap.from_dict(intent_map.to_dict())
+    left: list[str] = []
+    if kind == "reslice_scope":
+        left = trial.reslice(objection["scope_id"], groups, prefix=f"sl_writer{index}", summary=objection.get("detail", ""))
+    else:
+        problem = trial.apply_objection(objection, node_ids)
+        if problem:
+            return refused(f"The map stands: the objection could not be applied ({problem}). "
+                           "Write the condition for the map as it is.")
+    errors = trial.structure_errors(source_doc, schema_triples(schema_text, cedar_path=CEDAR_PATH))
+    if errors:
+        return refused("The map stands: the change would break the map's structure ("
+                       + "; ".join(errors[:3]) + "). Write the condition for the map as it is.")
+    question = MapObjectionQuestion(
+        objection=objection,
+        sentence=f"[{node.id}] {node.text}",
+        placement=placement,
+        affected=_scope_lines(intent_map, touched, text),
+        outline=intent_map.outline,
+    )
+    _, decision = _normalize_review_result(question, review_atom(question))
+    decision.atom_name = f"writer_map_objection:{node.id}"
+    decision.edit_delta = {**(decision.edit_delta or {}), "stage": "stage2_writer_map_objection",
+                           "source_node_ids": [node.id], "objection": objection}
+    if decision.action != "approve":
+        decision.reason = ("The map review kept the map: " + (decision.reason or "")
+                           + " Write the condition for the map as it is.")
+        return False, decision, []
+    intent_map.scopes, intent_map.slices, intent_map.sentences = trial.scopes, trial.slices, trial.sentences
+    return True, decision, left
 
 
 def _duplicate_decision(atom_name: str, stage: str) -> AtomDecision:

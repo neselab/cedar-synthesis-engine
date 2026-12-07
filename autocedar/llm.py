@@ -46,6 +46,7 @@ from autocedar.intent_map import (
     IntentMap,
     MapScope,
     MapSentence,
+    MapObjectionQuestion,
     MapSlice,
     PermissionsQuestion,
     SliceQuestion,
@@ -329,6 +330,52 @@ class AtomReviewResponse(BaseModel):
 
     decision: Literal["approve", "reject"]
     reason: str
+
+
+class _LLMNamedReview(BaseModel):
+    atom_name: str
+    decision: Literal["approve", "reject"]
+    reason: str
+
+
+class AtomBatchReviewResponse(BaseModel):
+    """One decision per atom, when several atoms are reviewed in one call."""
+
+    reviews: list[_LLMNamedReview]
+
+
+class _LLMScopeAnswer(BaseModel):
+    scope_id: str
+    complete: bool
+    reason: str
+
+
+class PermissionsBatchResponse(BaseModel):
+    """One yes/no answer per scope to the permissions question."""
+
+    answers: list[_LLMScopeAnswer]
+
+
+class _LLMWriterObjection(BaseModel):
+    kind: Literal["move_condition", "drop_sentence", "make_interpretation", "reslice_scope"]
+    detail: str
+    slice_ids: list[str] = Field(default_factory=list)
+    restricts_scope_ids: list[str] = Field(default_factory=list)
+    scope_id: str = ""
+    slice_groups: list[list[str]] = Field(default_factory=list)
+
+
+class ConditionAtomsResponse(BaseModel):
+    """Condition atoms for one requirement, or an objection to where the map puts it."""
+
+    atoms: list[_LLMPropertyAtom]
+    map_objection: Optional[_LLMWriterObjection] = None
+
+
+class ConditionProposal(list):
+    """The proposed condition atoms; ``map_objection`` is the writer's objection to the map, if any."""
+
+    map_objection: dict[str, Any] | None = None
 
 
 class _LLMMapObjection(BaseModel):
@@ -992,10 +1039,71 @@ class LLMClient:
                 f"```json\n{json.dumps(decision_json, separators=(',', ':'))}\n```\n\n"
                 "Return one condition atom for each scope in the packet."
             ),
-            output_format=PropertyAtomsResponse,
+            output_format=ConditionAtomsResponse,
             effort_override=_stage2_effort(self._provider, self._effort),
         )
-        return [_translate_property_atom(atom) for atom in response.parsed_output.atoms]
+        proposal = ConditionProposal(_translate_property_atom(atom) for atom in response.parsed_output.atoms)
+        objection = response.parsed_output.map_objection
+        proposal.map_objection = objection.model_dump() if objection is not None else None
+        return proposal
+
+    def review_atoms_batch(
+        self,
+        *,
+        atoms: list[Any],
+        spec_text: str,
+        schema_text: str,
+        approved_atoms: list[PropertyAtom],
+    ) -> dict[str, AtomReviewResponse]:
+        """Judge several atoms in one call, each on its own; returns the reviews by atom name."""
+        from autocedar.atoms import to_dict as _atom_to_dict
+
+        kind = "property atoms" if isinstance(atoms[0], PropertyAtom) else "schema atoms"
+        user_turn = (
+            f"Review each of these {len(atoms)} {kind} against the requirements, each on its own, "
+            "with the same care as a single atom. Return one review per atom, with its exact name.\n\n"
+            f"```json\n{json.dumps([_atom_to_dict(a) for a in atoms], indent=2, default=str)}\n```\n\n"
+            "Earlier approved property atoms:\n"
+            f"```json\n{json.dumps([_summarize_property_atom(a) for a in approved_atoms], separators=(',', ':'))}\n```\n\n"
+            "Current Cedar schema (may be empty while the schema is being built):\n"
+            f"```cedarschema\n{schema_text}\n```"
+        )
+        response = self._call_parse(
+            system_prompt=_load_prompt("atom_review.md"),
+            spec_text=spec_text,
+            user_turn=user_turn,
+            output_format=AtomBatchReviewResponse,
+            effort_override=_stage2_effort(self._provider, self._effort),
+        )
+        return {
+            r.atom_name: AtomReviewResponse(decision=r.decision, reason=r.reason)
+            for r in response.parsed_output.reviews
+        }
+
+    def answer_permissions_batch(self, *, question: PermissionsQuestion, outline: str) -> dict[str, _LLMScopeAnswer]:
+        """The permissions question for several scopes in one call, answered for each scope on its own."""
+        response = self._call_parse(
+            system_prompt=_load_prompt("permissions_complete.md"),
+            spec_text=outline,
+            user_turn=question.render() + (
+                "\n\nAnswer for each scope on its own, by its id: a document can list every way to "
+                "allow one action and only examples of another."
+            ),
+            output_format=PermissionsBatchResponse,
+            effort_override=_stage2_effort(self._provider, self._effort),
+        )
+        return {a.scope_id: a for a in response.parsed_output.answers}
+
+    def answer_map_objection(self, *, question: MapObjectionQuestion, outline: str) -> AtomReviewResponse:
+        """Judge the condition writer's objection to the map (approve = change the map)."""
+        response = self._call_parse(
+            system_prompt=_load_prompt("map_objection.md"),
+            spec_text=outline,
+            user_turn=question.render(),
+            output_format=AtomReviewResponse,
+            effort_override=_stage2_effort(self._provider, self._effort),
+        )
+        return response.parsed_output
 
     def answer_question_about_atom(
         self,

@@ -742,14 +742,19 @@ def test_noisy_mode_drops_an_unsolved_requirement_and_synthesizes_the_rest(tmp_p
     assert run_verification(str(result.candidate_path.parent)).loss == 0
 
 
-def test_noisy_mode_uses_a_map_the_reviewer_still_rejects(tmp_path: Path) -> None:
+def test_a_second_reviewer_settles_a_map_the_first_still_rejects(tmp_path: Path) -> None:
     spec, schema, doc = _setup(tmp_path)
     calls: list[dict] = []
+    settled: list[str] = []
 
     def reviewer(atom):
         if isinstance(atom, IntentMap):
             return AtomDecision("intent_map", "reject", reason="Sentence 3 is not a requirement.")
         return approve_checked(atom)
+
+    def second(imap):
+        settled.append(imap.review_text)
+        return AtomDecision("intent_map", "approve")
 
     result = author(
         spec, tmp_path / "out", session_id="noisy-map",
@@ -760,14 +765,67 @@ def test_noisy_mode_uses_a_map_the_reviewer_still_rejects(tmp_path: Path) -> Non
         schema_path_override=str(schema),
         max_map_rounds=2,
         noisy=True,
+        settle_map=second,
     )
 
     assert len(calls) == 2
+    assert len(settled) == 1 and "not a requirement" in settled[0]
     assert result.candidate_path.is_file()
     record = json.loads((result.session_dir / "stage0" / "intent_map.json").read_text())
-    assert record["approved"] is False
-    assert record["accepted_in_noisy_mode"] is True
-    assert "not a requirement" in record["open_objections"]
+    assert record["approved"] is True
+    assert record["settled_by_second_reviewer"] is True
+    assert "not a requirement" in record["open_objections"][0]
+
+
+def test_open_map_objections_stop_the_run_without_a_second_reviewer(tmp_path: Path) -> None:
+    spec, schema, doc = _setup(tmp_path)
+
+    def reviewer(atom):
+        if isinstance(atom, IntentMap):
+            return AtomDecision("intent_map", "reject", reason="Sentence 3 is not a requirement.")
+        return approve_checked(atom)
+
+    result = author(
+        spec, tmp_path / "out", session_id="noisy-open",
+        review_atom=reviewer,
+        map_intent=lambda **kw: work_order_map(doc),
+        propose_property_atom=Proposer(doc),
+        synthesize=_synthesize_exact,
+        schema_path_override=str(schema),
+        max_map_rounds=1,
+        noisy=True,
+    )
+
+    assert not result.candidate_path.is_file()
+    assert "No second reviewer" in " ".join(result.notes)
+
+
+def test_objections_the_second_reviewer_upholds_stop_the_run(tmp_path: Path) -> None:
+    spec, schema, doc = _setup(tmp_path)
+
+    def reviewer(atom):
+        if isinstance(atom, IntentMap):
+            return AtomDecision("intent_map", "reject", reason="Sentence 3 is not a requirement.")
+        return approve_checked(atom)
+
+    def second(imap):
+        return AtomDecision("intent_map", "reject", reason="Agreed.", edit_delta={
+            "map_objections": [{"kind": "other", "detail": "Sentence 3 is not a requirement."}]})
+
+    result = author(
+        spec, tmp_path / "out", session_id="noisy-upheld",
+        review_atom=reviewer,
+        map_intent=lambda **kw: work_order_map(doc),
+        propose_property_atom=Proposer(doc),
+        synthesize=_synthesize_exact,
+        schema_path_override=str(schema),
+        max_map_rounds=1,
+        noisy=True,
+        settle_map=second,
+    )
+
+    assert not result.candidate_path.is_file()
+    assert "did not settle" in " ".join(result.notes)
 
 
 def test_noisy_mode_leaves_out_a_scope_the_fixed_schema_lacks(tmp_path: Path) -> None:
@@ -797,6 +855,37 @@ def test_noisy_mode_leaves_out_a_scope_the_fixed_schema_lacks(tmp_path: Path) ->
     assert record["approved"] is True
     assert record["rounds"][0]["left_out"] == [ids["rule"]]
     assert "s_archive" not in {s["id"] for s in record["map"]["scopes"]}
+
+
+def test_noisy_mode_adds_a_missing_action_through_schema_repair(tmp_path: Path) -> None:
+    spec, schema, doc = _setup(tmp_path)
+    ids = node_ids(doc)
+
+    def mapper(**kw) -> IntentMap:
+        imap = work_order_map(doc)
+        imap.scopes.append(MapScope("s_archive", "archive", "User", "WorkOrder", True, "Archive"))
+        imap.slices.append(MapSlice("sl_archive", "s_archive", "anyone archives"))
+        imap.sentences = [s for s in imap.sentences if s.node_id != ids["rule"]]
+        imap.sentences.append(MapSentence(ids["rule"], "condition", ["sl_archive"]))
+        return imap
+
+    def propose_schema_atoms(text: str):
+        return [ActionAtom("archive", "stub", "", "", principal_types=["User"], resource_types=["WorkOrder"])]
+
+    result = author(
+        spec, tmp_path / "out", session_id="noisy-extend",
+        review_atom=approve_checked,
+        map_intent=mapper,
+        propose_property_atom=Proposer(doc, skip={ids["rule"]}),
+        propose_schema_atoms=propose_schema_atoms,
+        synthesize=_synthesize_exact,
+        schema_path_override=str(schema),
+        noisy=True,
+    )
+
+    record = json.loads((result.session_dir / "stage0" / "intent_map.json").read_text())
+    assert "s_archive" in {s["id"] for s in record["map"]["scopes"]}
+    assert all(not r.get("left_out") for r in record["rounds"])
 
 
 def test_noisy_mode_completes_the_schema_for_the_mapped_requirements(tmp_path: Path) -> None:
@@ -861,13 +950,14 @@ def test_noisy_mode_keeps_the_last_reviewed_map_when_a_revision_call_fails(tmp_p
         synthesize=_synthesize_exact,
         schema_path_override=str(schema),
         noisy=True,
+        settle_map=lambda imap: AtomDecision("intent_map", "approve"),
     )
 
     assert len(calls) == 2
     assert result.candidate_path.is_file()
     record = json.loads((result.session_dir / "stage0" / "intent_map.json").read_text())
-    assert record["accepted_in_noisy_mode"] is True
-    assert "timed out" in record["open_objections"]
+    assert record["settled_by_second_reviewer"] is True
+    assert "Merge the two slices" in record["open_objections"][0]
 
 
 def test_noisy_mode_removes_a_sentence_both_models_read_as_no_condition(tmp_path: Path) -> None:
@@ -937,7 +1027,7 @@ def test_noisy_mode_adds_a_field_an_atom_needed_after_the_schema_completion(tmp_
     assert late["batches"][0]["added"] == ["WorkOrder__onHold"]
 
 
-def test_noisy_resume_keeps_a_map_used_without_approval(tmp_path: Path) -> None:
+def test_noisy_resume_keeps_a_map_the_second_reviewer_settled(tmp_path: Path) -> None:
     spec, schema, doc = _setup(tmp_path)
     calls: list[dict] = []
 
@@ -954,6 +1044,7 @@ def test_noisy_resume_keeps_a_map_used_without_approval(tmp_path: Path) -> None:
         schema_path_override=str(schema),
         max_map_rounds=1,
         noisy=True,
+        settle_map=lambda imap: AtomDecision("intent_map", "approve"),
     )
     first = author(spec, tmp_path / "out", session_id="first", **common)
     resumed = author(spec, tmp_path / "out", session_id="again", resume_from=first.session_dir, **common)
